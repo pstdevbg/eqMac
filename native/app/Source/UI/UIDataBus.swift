@@ -52,13 +52,6 @@ class UIDataBus: DataBus {
       }
       return nil
     }
-    
-    self.on(.GET, "/width") { _, res in
-      DispatchQueue.main.async {
-        res.send([ "width": self.state.width ])
-      }
-      return nil
-    }
 
     self.on(.POST, "/width") { data, _ in
       guard let width = data["width"] as? Double, width > 0 else {
@@ -69,10 +62,6 @@ class UIDataBus: DataBus {
       return "UI Width has been set"
     }
 
-    self.on(.GET, "/settings") { _, _ in
-      return self.state.settings
-    }
-    
     self.on(.GET, "/settings") { _, _ in
       return self.state.settings
     }
@@ -201,7 +190,8 @@ class UIDataBus: DataBus {
       return "UI Scale has been set"
     }
 
-    self.isShownChangedListener = UI.isShownChanged.on { isShown in
+    self.isShownChangedListener = UI.isShownChanged.on { [weak self] isShown in
+      guard let self = self else { return }
       self.send(to: "/shown", data: JSON([ "isShown": isShown ]))
     }
 

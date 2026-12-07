@@ -38,9 +38,15 @@ class OutputsDataBus: DataBus {
       throw "Invalid Device ID specified"
     }
     
-    AudioDeviceEvents.on(.isJackConnectedChanged, persistent: true, sendOutputDevices)
-    AudioDeviceEvents.on(.listChanged, persistent: true, sendOutputDevices)
-    AudioDeviceEvents.onDeviceListChanged(persistent: true, sendOutputDevices)
+    AudioDeviceEvents.on(.isJackConnectedChanged, persistent: true) { [weak self] device in
+      self?.sendOutputDevices(args: device)
+    }
+    AudioDeviceEvents.on(.listChanged, persistent: true) { [weak self] device in
+      self?.sendOutputDevices(args: device)
+    }
+    AudioDeviceEvents.onDeviceListChanged(persistent: true) { [weak self] devices in
+      self?.sendOutputDevices(args: devices)
+    }
 
     outputCreatedListener = Application.outputCreated.on { [weak self] in
       guard let self = self, let output = Application.output else { return }

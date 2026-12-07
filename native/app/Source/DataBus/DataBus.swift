@@ -40,7 +40,8 @@ class DataBus {
   
   func on (_ method: DataMethod, _ path: String, _ handler: @escaping DataBusHandler) {
     let event = constructEventName(method: method, path: path)
-    self.bridge.on(event: event) { (data, res) in
+    self.bridge.on(event: event) { [weak self] (data, res) in
+      guard let self = self else { return }
       do {
         let middlewareHandlers = self.getMiddlewareHandlersMatching(method: method, path: path)
         
@@ -64,7 +65,7 @@ class DataBus {
     let event = constructEventName(method: method, path: path)
     let wildcardEvent = constructEventName(method: .ANY, path: path)
     let matchingKeys = keys.filter { key in
-      return event.hasPrefix(key) || event.hasPrefix(wildcardEvent)
+      return event.hasPrefix(key) || wildcardEvent.hasPrefix(key)
     }
 
     for (_, key) in matchingKeys.enumerated() {

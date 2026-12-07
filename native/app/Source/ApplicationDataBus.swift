@@ -97,7 +97,8 @@ class ApplicationDataBus: DataBus {
     self.add("/ui", UIDataBus.self)
     self.add("/settings", SettingsDataBus.self)
     
-    errorListener = Application.error.on { error in
+    errorListener = Application.error.on { [weak self] error in
+      guard let self = self else { return }
       self.send(to: "/error", data: [ "error": error ])
     }
 

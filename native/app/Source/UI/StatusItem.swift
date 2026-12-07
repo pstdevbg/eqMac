@@ -130,7 +130,11 @@ class StatusItem {
   @IBAction private func wasClicked (sender: NSStatusItem) {
     highlighted = false
 
-    let event = NSApp.currentEvent!
+    guard let event = NSApp.currentEvent else {
+      item.popUpMenu(dummyMenu)
+      clicked.emit()
+      return
+    }
     
     if (event.type == .rightMouseDown) {
       item.popUpMenu(rightClickMenu)
@@ -139,7 +143,6 @@ class StatusItem {
       item.popUpMenu(dummyMenu)
       clicked.emit()
     }
-    
   }
   
   // MARK: - Listeners

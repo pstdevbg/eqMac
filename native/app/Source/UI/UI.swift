@@ -103,12 +103,50 @@ class UI: StoreSubscriber {
   static func unarchiveZip () {
     // Unpack Archive
     let fs = FileManager.default
-    
+    let supportPath = Application.supportPath
+
     // Always use the UI bundled with this build
-    let bundleUIZipPath = Bundle.main.url(forResource: "ui", withExtension: "zip", subdirectory: "Embedded")!
-    try? fs.removeItem(at: localZipPath)
-    try! fs.copyItem(at: bundleUIZipPath, to: localZipPath)
-    try! Zip.unzipFile(localZipPath, destination: localPath, overwrite: true, password: nil) // Unzip
+    guard let bundleUIZipPath = Bundle.main.url(forResource: "ui", withExtension: "zip", subdirectory: "Embedded") else {
+      Console.log("Failed to locate bundled ui.zip")
+      return
+    }
+
+    let stagingPath = supportPath.appendingPathComponent("ui-staging", isDirectory: true)
+    defer {
+      try? fs.removeItem(at: localZipPath)
+      if fs.fileExists(atPath: stagingPath.path) {
+        try? fs.removeItem(at: stagingPath)
+      }
+    }
+
+    do {
+      try fs.createDirectory(at: supportPath, withIntermediateDirectories: true, attributes: nil)
+
+      // Clean up stale ui-*.zip archives left in Application Support
+      if let items = try? fs.contentsOfDirectory(at: supportPath, includingPropertiesForKeys: nil) {
+        for item in items where item.lastPathComponent.hasPrefix("ui-") && item.pathExtension == "zip" {
+          try? fs.removeItem(at: item)
+        }
+      }
+
+      if fs.fileExists(atPath: stagingPath.path) {
+        try fs.removeItem(at: stagingPath)
+      }
+      try fs.createDirectory(at: stagingPath, withIntermediateDirectories: true, attributes: nil)
+
+      try? fs.removeItem(at: localZipPath)
+      try fs.copyItem(at: bundleUIZipPath, to: localZipPath)
+      try Zip.unzipFile(localZipPath, destination: stagingPath, overwrite: true, password: nil)
+
+      // Atomically replace localPath so stale hashed bundles don't accumulate and localPath is never left missing
+      if fs.fileExists(atPath: localPath.path) {
+        _ = try fs.replaceItemAt(localPath, withItemAt: stagingPath)
+      } else {
+        try fs.moveItem(at: stagingPath, to: localPath)
+      }
+    } catch {
+      Console.log("Failed to unarchive UI: \(error.localizedDescription)")
+    }
   }
   
   static var localZipPath: URL {
@@ -143,6 +181,14 @@ class UI: StoreSubscriber {
 
   static var isShown: Bool {
     return window.isShown
+  }
+
+  static func updateIsShown (_ shown: Bool? = nil) {
+    let current = shown ?? UI.isShown
+    if UI.cachedIsShown != current {
+      UI.cachedIsShown = current
+      UI.isShownChanged.emit(current)
+    }
   }
   
   static var mode: UIMode = .window {
@@ -190,17 +236,37 @@ class UI: StoreSubscriber {
   static func show () {
     DispatchQueue.main.async {
       if mode == .popover {
-        // If mode is Popover move the window to where the Popover would be
-        if let frame = statusItem.item.button?.window?.frame {
+        // If mode is Popover move the window below the status item, clamped to the active screen's visible frame
+        if let buttonWindow = statusItem.item.button?.window {
+          let frame = buttonWindow.frame
           var point = frame.origin
           point.x = point.x - window.frame.width / 2 + frame.width / 2
-          point.y -= 10
+          point.y = frame.origin.y - window.frame.height - 10
+
+          let screen = buttonWindow.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+          if let visibleFrame = screen?.visibleFrame {
+            if window.frame.width <= visibleFrame.width {
+              point.x = min(max(point.x, visibleFrame.minX), visibleFrame.maxX - window.frame.width)
+            } else {
+              point.x = visibleFrame.minX
+            }
+            if window.frame.height <= visibleFrame.height {
+              point.y = min(max(point.y, visibleFrame.minY), visibleFrame.maxY - window.frame.height)
+            } else {
+              point.y = visibleFrame.maxY - window.frame.height
+            }
+          }
+
           window.setFrameOrigin(point)
         }
       }
 
       window.show()
       NSApp.activate(ignoringOtherApps: true)
+      UI.updateIsShown(true)
     }
   }
   
@@ -208,6 +274,7 @@ class UI: StoreSubscriber {
     DispatchQueue.main.async {
       window.close()
       NSApp.hide(self)
+      UI.updateIsShown(false)
     }
   }
 
@@ -269,16 +336,7 @@ class UI: StoreSubscriber {
         UI.setupListeners()
         UI.load()
 
-        func checkIfVisible () {
-          let shown = UI.isShown
-          if (UI.cachedIsShown != shown) {
-            UI.cachedIsShown = shown
-            UI.isShownChanged.emit(shown)
-          }
-          Async.delay(1000) { checkIfVisible() }
-        }
-
-        checkIfVisible()
+        UI.updateIsShown()
         completion()
         Async.delay(1000) {
           UI.duringInit = false

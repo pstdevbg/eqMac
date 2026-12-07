@@ -38,7 +38,19 @@ class Window: NSWindow, NSWindowDelegate {
   }
 
   func windowDidChangeOcclusionState(_ notification: Notification) {
-    // occlusionState.contains(.visible)
+    UI.updateIsShown(self.isVisible && self.occlusionState.contains(.visible))
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    UI.updateIsShown(false)
+  }
+
+  func windowDidMiniaturize(_ notification: Notification) {
+    UI.updateIsShown(false)
+  }
+
+  func windowDidDeminiaturize(_ notification: Notification) {
+    UI.updateIsShown()
   }
   var isShown: Bool {
     get {
@@ -159,7 +171,7 @@ class Window: NSWindow, NSWindowDelegate {
   }
   
   override var isMainWindow: Bool {
-    return super.isMainWindow || (self.parent?.isMainWindow ?? true)
+    return super.isMainWindow || (self.parent?.isMainWindow ?? false)
   }
   
   override var canBecomeKey: Bool {
@@ -167,7 +179,7 @@ class Window: NSWindow, NSWindowDelegate {
   }
   
   override var isKeyWindow: Bool {
-    return super.isKeyWindow || (self.parent?.isKeyWindow ?? true)
+    return super.isKeyWindow || (self.parent?.isKeyWindow ?? false)
   }
   
   override func performDrag(with event: NSEvent) {

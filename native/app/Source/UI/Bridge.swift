@@ -28,42 +28,53 @@ class Bridge {
 
   func call (handler: String, data: JSON?, _ callback: ((String?, JSON?) -> Void)? = nil) {
     self.bridge.callHandler(handler, data: data?.dictionaryObject ?? data?.object, responseCallback: { respData in
-      if let data: BridgeResponseData = respData as? BridgeResponseData {
-        if let error = data.error {
-          if callback != nil {
-            callback!(error, nil)
-          }
+      guard let callback = callback else { return }
+      if let dict = respData as? [String: Any] {
+        if let error = dict["error"] as? String {
+          callback(error, nil)
           return
         }
-        if callback != nil {
-          callback!(nil, data.data)
-        }
+        let payload = dict["data"].map { JSON($0) }
+        callback(nil, payload)
         return
       }
-      if callback != nil {
-        callback!("Invalid Response Data: \(String(describing: respData))", nil)
+      if let data = respData as? BridgeResponseData {
+        if let error = data.error {
+          callback(error, nil)
+          return
+        }
+        callback(nil, data.data)
+        return
       }
-      return
+      callback("Invalid Response Data: \(String(describing: respData))", nil)
     })
   }
 
   func on (event: String, handler: @escaping (_ data: JSON?, _ res: BridgeResponse) -> Void) {
     self.bridge.registerHandler(event) { (data, responseCallback) in
-      let send = { (resp: JSON?) in
-        if (resp == nil || resp == JSON.null || resp!.type == SwiftyJSON.Type.unknown) {
-          responseCallback!([ "data": nil ])
-        } else if let dict = resp!.dictionaryObject {
-          responseCallback!([ "data": dict ])
-        } else if let array = resp!.arrayObject {
-          responseCallback!([ "data": array ])
-        } else if let str = resp!.string {
-          responseCallback!([ "data": str ])
+      let send: (JSON?) -> Void = { resp in
+        guard let resp = resp, resp != JSON.null, resp.type != SwiftyJSON.Type.unknown else {
+          responseCallback?([ "data": nil ])
+          return
+        }
+        if let dict = resp.dictionaryObject {
+          responseCallback?([ "data": dict ])
+        } else if let array = resp.arrayObject {
+          responseCallback?([ "data": array ])
+        } else if let str = resp.string {
+          responseCallback?([ "data": str ])
+        } else if let bool = resp.bool {
+          responseCallback?([ "data": bool ])
+        } else if let num = resp.number {
+          responseCallback?([ "data": num ])
+        } else {
+          responseCallback?([ "data": resp.object ])
         }
       }
-      let error = { (err: String) in
-        responseCallback!([ "error": err ])
+      let error: (String) -> Void = { err in
+        responseCallback?([ "error": err ])
       }
-      handler(data != nil ? JSON(data!) : nil, BridgeResponse(send: send, error: error))
+      handler(data.map { JSON($0) }, BridgeResponse(send: send, error: error))
     }
   }
 }

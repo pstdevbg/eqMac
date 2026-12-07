@@ -74,8 +74,7 @@ class ViewController: NSViewController, WKNavigationDelegate {
   }
   
   func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-    let cred = URLCredential(trust: challenge.protectionSpace.serverTrust!)
-    completionHandler(.useCredential, cred)
+    completionHandler(.performDefaultHandling, nil)
   }
   
 }
