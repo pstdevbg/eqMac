@@ -112,7 +112,8 @@ class Application {
     
     equalizersTypeChangedListener = Equalizers.typeChanged.on { _ in
       if (enabled) {
-        stopSave {}
+        // The real device only plays for a moment while the pipeline is rebuilt, so don't lower its volume
+        stopSave(compensateGain: false) {}
         Async.delay(100) {
           setupAudio()
         }
@@ -264,6 +265,7 @@ class Application {
     lastKnownDeviceStack.append(selectedDevice!)
 
     ignoreEvents = true
+    restoreVolumeLoweredForPreamp(on: selectedDevice!)
     var volume: Double = Application.store.state.volume.gain
     var muted = store.state.volume.muted
     var balance = store.state.volume.balance
@@ -450,12 +452,14 @@ class Application {
     ignoreNextDriverMuteEvent = false
   }
   
-  private static func switchBackToLastKnownDevice () {
+  private static func switchBackToLastKnownDevice (compensateGain: Bool) {
     // If the active equalizer global gain hass been lowered we need to equalize the volume to avoid blowing people ears out
     let device = getLastKnowDeviceFromStack()
 
     let globalGain = ({ () -> Double in
       let equalizersState = store.state.effects.equalizers
+      // A bypassed equalizer doesn't apply its preamp, so there's nothing to make up for
+      guard compensateGain, equalizersState.enabled else { return 0 }
       let eqType = equalizersState.type
 
       switch eqType {
@@ -480,8 +484,12 @@ class Application {
     })()
 
 
+    // Only the latest hand-back is remembered; it's cleared when this one doesn't lower the volume
+    Storage[.loweredDeviceVolume] = nil
+
     if (globalGain < 0) {
       if (device.canSetVirtualMasterVolume(direction: .playback)) {
+        let originalVolumes = readVolumes(of: device, channels: [])
         var decibels =
           device.volumeInDecibels(channel: 0, direction: .playback)
           ?? device.volumeInDecibels(channel: 1, direction: .playback)
@@ -489,18 +497,74 @@ class Application {
         decibels = decibels + Float(globalGain)
         let newVolume = device.decibelsToScalar(volume: decibels, channel: 0, direction: .playback) ?? device.decibelsToScalar(volume: decibels, channel: 1, direction: .playback) ?? 0.1
         device.setVirtualMasterVolume(newVolume, direction: .playback)
+        rememberVolumeLoweredForPreamp(on: device, channels: [], originalVolumes: originalVolumes)
       } else if (device.canSetVolume(channel: 1, direction: .playback)) {
+        let channels = Array(1...device.channels(direction: .playback))
+        let originalVolumes = readVolumes(of: device, channels: channels)
         var decibels = device.volumeInDecibels(channel: 1, direction: .playback)!
         decibels = decibels + Float(globalGain)
-        for channel in 1...device.channels(direction: .playback) {
+        for channel in channels {
           device.setVolume(device.decibelsToScalar(volume: decibels, channel: channel, direction: .playback)!, channel: channel, direction: .playback)
         }
+        rememberVolumeLoweredForPreamp(on: device, channels: channels, originalVolumes: originalVolumes)
       }
     }
 
     Driver.name = ""
     AudioDevice.currentOutputDevice = device
     AudioDevice.currentSystemDevice = device
+  }
+
+  // The output device's volume before switchBackToLastKnownDevice lowered it to make up for the EQ preamp.
+  // startPassthrough puts it back. Otherwise the lowered volume would become eqMac's volume, and every
+  // off/on, sleep/wake or quit/relaunch would lower it a little more.
+  struct LoweredDeviceVolume: Codable, DefaultsSerializable {
+    let deviceUID: String
+    // Empty when the virtual main volume was lowered, otherwise the channels that were
+    let channels: [UInt32]
+    let originalVolumes: [Float32]
+    let loweredVolumes: [Float32]
+  }
+
+  private static func readVolumes (of device: AudioDevice, channels: [UInt32]) -> [Float32]? {
+    if channels.isEmpty {
+      return device.virtualMasterVolume(direction: .playback).map { [ $0 ] }
+    }
+    let volumes = channels.compactMap { device.volume(channel: $0, direction: .playback) }
+    return volumes.count == channels.count ? volumes : nil
+  }
+
+  private static func rememberVolumeLoweredForPreamp (on device: AudioDevice, channels: [UInt32], originalVolumes: [Float32]?) {
+    // Read back rather than keep the requested value: devices round it to their own volume steps
+    guard let uid = device.uid,
+          let originalVolumes = originalVolumes,
+          let loweredVolumes = readVolumes(of: device, channels: channels),
+          loweredVolumes != originalVolumes else { return }
+    Storage[.loweredDeviceVolume] = LoweredDeviceVolume(
+      deviceUID: uid,
+      channels: channels,
+      originalVolumes: originalVolumes,
+      loweredVolumes: loweredVolumes
+    )
+  }
+
+  private static func restoreVolumeLoweredForPreamp (on device: AudioDevice) {
+    guard let lowered = Storage[.loweredDeviceVolume], lowered.deviceUID == device.uid else { return }
+    Storage[.loweredDeviceVolume] = nil
+
+    // If the volume was changed since, e.g. with the volume keys, the user's choice wins
+    guard let currentVolumes = readVolumes(of: device, channels: lowered.channels),
+          currentVolumes.count == lowered.loweredVolumes.count,
+          zip(currentVolumes, lowered.loweredVolumes).allSatisfy({ abs($0 - $1) < 0.005 }) else { return }
+
+    if lowered.channels.isEmpty {
+      device.setVirtualMasterVolume(lowered.originalVolumes[0], direction: .playback)
+    } else {
+      for (channel, volume) in zip(lowered.channels, lowered.originalVolumes) {
+        device.setVolume(volume, channel: channel, direction: .playback)
+      }
+    }
+    Console.log("Restored the volume lowered for the EQ preamp: \(lowered.loweredVolumes) -> \(lowered.originalVolumes)")
   }
 
   static func stopEngines (_ completion: @escaping () -> Void) {
@@ -530,13 +594,13 @@ class Application {
 //    }
   }
 
-  static func stopSave (_ completion: @escaping () -> Void) {
-    Storage.synchronize()
+  static func stopSave (compensateGain: Bool = true, _ completion: @escaping () -> Void) {
     stopListeners()
     stopRemoveEngines {
       if Driver.device != nil {
-        switchBackToLastKnownDevice()
+        switchBackToLastKnownDevice(compensateGain: compensateGain)
       }
+      Storage.synchronize()
       completion()
     }
   }

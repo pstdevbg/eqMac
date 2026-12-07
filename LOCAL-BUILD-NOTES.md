@@ -84,6 +84,9 @@ The root `yarn.lock` is committed, although upstream git-ignores it, so that fre
 
 - **Driver crashed the audio helper (memory tagging).** `UInt32.init(from: [UInt8])` let a pointer escape `withUnsafeBufferPointer` and read freed memory. On newer Apple Silicon Macs, memory tagging (MTE) catches this and kills `com.apple.audio.Core-Audio-Driver-Service.helper` (`EXC_ARM_MTE_TAGCHECK_FAIL`) the first time CoreAudio queries the driver. The plugin loaded but never published its device. Replaced with a safe byte fold that produces the same values (`native/shared/Source/NumericTypesConversions.swift`).
 - **Crash on quit.** `getLastKnowDeviceFromStack()` force-unwrapped `Driver.device`, which crashed whenever the app quit without a driver device. `stopSave` now skips switching back when there's no device (`Application.swift`).
+- **Volume dropped further with every off/on.** When eqMac hands audio back to the real device (turning off, sleep, quit), `switchBackToLastKnownDevice` lowers the device's volume by the active preset's negative preamp or global gain, so the sound doesn't jump up. Turning eqMac on again read that lowered volume as its own and never raised it, so every off/on, sleep/wake or quit/relaunch took off a few more dB. It also lowered the volume when the equalizer was switched off, though a bypassed equalizer applies no preamp, and on every equalizer type switch, though the device is only handed back for about 100 ms while the pipeline is rebuilt. Now (`Application.swift`):
+  - There's no compensation while the equalizer is off, or on a type switch (`stopSave(compensateGain: false)`).
+  - The device's volume before and after lowering is saved in UserDefaults under `loweredDeviceVolume` (`Application.LoweredDeviceVolume`), so it survives a quit. `startPassthrough` restores the original volume if the same device (by UID) is still within 0.005 of the lowered volume. If the volume was changed in the meantime, it's left alone. Only the latest hand-back is remembered.
 
 ## Parametric EQ and AutoEq
 
@@ -145,6 +148,7 @@ So the conversion depends on the sample rate: `Engine` passes the device's rate 
 - **Main preset list:** the preset list in the main window is still an `eqm-dropdown`. It opens towards whichever side has more room and scrolls, but it hasn't been tested with a very large number of presets.
 - **Signing:** the app and driver are ad-hoc signed only. They run on this Mac, but not on other Macs without being re-signed.
 - **No automated tests:** the project has no test target. The checks above were run as standalone harnesses (offline `AVAudioUnitEQ` rendering, the AutoEq client against live data, and the response math) plus headless screenshots of the UI with a mocked native bridge. They aren't part of the repo.
+- **Preamp compensation on some USB DACs:** some devices report their volume in dB but fail the dB-to-scalar conversion. The Topping DX5 II returns `kAudioHardwareUnknownPropertyError` (`'who?'`). `switchBackToLastKnownDevice` then falls back to a volume of 0.1, so turning eqMac off drops the device to 10% instead of by the preamp. Turning eqMac on restores the earlier volume.
 - **Inherited from upstream:** the driver project hard-codes `~/askpass.sh` for `sudo -A`. `build.sh` skips that step.
 
 ## Debugging tips

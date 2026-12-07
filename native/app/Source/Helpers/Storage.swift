@@ -18,6 +18,7 @@ extension DefaultsKeys {
   // Device
   static let lastKnownOutputDeviceId = DefaultsKey<Int?>("lastKnownOutputDeviceId")
   static let lastKnownInputDeviceId = DefaultsKey<Int?>("lastKnownInputDeviceId")
+  static let loweredDeviceVolume = DefaultsKey<Application.LoweredDeviceVolume?>("loweredDeviceVolume")
   
   // Effects
   // Effects - Equalizer
