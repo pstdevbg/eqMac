@@ -76,7 +76,7 @@ public class AudioObject {
     ///
     /// - Returns: *(optional)* An audio object's name.
     public var name: String? {
-        var name: CFString = "" as CFString
+        var nameRef: Unmanaged<CFString>? = nil
 
         let address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
@@ -84,9 +84,10 @@ public class AudioObject {
             mElement: kAudioObjectPropertyElementMaster
         )
 
-        let status = getPropertyData(address, andValue: &name)
+        let status = getPropertyData(address, andValue: &nameRef)
 
-        return noErr == status ? (name as String) : nil
+        guard noErr == status, let cfName = nameRef?.takeRetainedValue() else { return nil }
+        return cfName as String
     }
 }
 
@@ -99,5 +100,5 @@ extension AudioObject: Hashable {
 
 /// :nodoc:
 public func == (lhs: AudioObject, rhs: AudioObject) -> Bool {
-    return lhs.hashValue == rhs.hashValue
+    return lhs.objectID == rhs.objectID
 }

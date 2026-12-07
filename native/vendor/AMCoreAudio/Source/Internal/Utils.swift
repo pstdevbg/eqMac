@@ -9,6 +9,7 @@
 import CoreAudio
 import Foundation
 
+private let logDateFormatterLock = NSLock()
 private let logDateFormatter: DateFormatter = {
     $0.locale = NSLocale.current
     $0.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -18,8 +19,11 @@ private let logDateFormatter: DateFormatter = {
 
 func log(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
     let filename = file.components(separatedBy: "/").last ?? file
+    logDateFormatterLock.lock()
+    let timestamp = logDateFormatter.string(from: Date())
+    logDateFormatterLock.unlock()
 
-    print("\(logDateFormatter.string(from: Date())) [AMCoreAudio] [\(filename):\(line)] \(function) > \(message)")
+    print("\(timestamp) [AMCoreAudio] [\(filename):\(line)] \(function) > \(message)")
 }
 
 func scope(direction: Direction) -> AudioObjectPropertyScope {

@@ -165,9 +165,9 @@ public final class AudioStream: AudioObject {
         }
 
         set {
-            var asbd = newValue
+            guard var asbd = newValue else { return }
 
-            if noErr == setStreamPropertyData(kAudioStreamPropertyPhysicalFormat, andValue: &asbd) {
+            if noErr != setStreamPropertyData(kAudioStreamPropertyPhysicalFormat, andValue: &asbd) {
                 log("Error setting physicalFormat to \(String(describing: newValue))")
             }
         }
@@ -187,9 +187,9 @@ public final class AudioStream: AudioObject {
         }
 
         set {
-            var asbd = newValue
+            guard var asbd = newValue else { return }
 
-            if noErr == setStreamPropertyData(kAudioStreamPropertyVirtualFormat, andValue: &asbd) {
+            if noErr != setStreamPropertyData(kAudioStreamPropertyVirtualFormat, andValue: &asbd) {
                 log("Error setting virtualFormat to \(String(describing: newValue))")
             }
         }
@@ -243,20 +243,24 @@ public final class AudioStream: AudioObject {
 
     // MARK: - Private Properties
 
+    private let registrationLock = NSRecursiveLock()
     private var isRegisteredForNotifications = false
 
-    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { (_, inAddresses) -> Void in
-        let address = inAddresses.pointee
-        let direction = AMCoreAudio.direction(to: address.mScope)
+    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { [weak self] (inNumberAddresses, inAddresses) -> Void in
+        guard let strongSelf = self else { return }
         let notificationCenter = NotificationCenter.defaultCenter
 
-        switch address.mSelector {
-        case kAudioStreamPropertyIsActive:
-            notificationCenter.publish(AudioStreamEvent.isActiveDidChange(audioStream: self))
-        case kAudioStreamPropertyPhysicalFormat:
-            notificationCenter.publish(AudioStreamEvent.physicalFormatDidChange(audioStream: self))
-        default:
-            break
+        for i in 0 ..< Int(inNumberAddresses) {
+            let address = inAddresses[i]
+
+            switch address.mSelector {
+            case kAudioStreamPropertyIsActive:
+                notificationCenter.publish(AudioStreamEvent.isActiveDidChange(audioStream: strongSelf))
+            case kAudioStreamPropertyPhysicalFormat:
+                notificationCenter.publish(AudioStreamEvent.physicalFormatDidChange(audioStream: strongSelf))
+            default:
+                break
+            }
         }
     }
 
@@ -266,7 +270,7 @@ public final class AudioStream: AudioObject {
     ///
     /// - Note: If identifier is not valid, `nil` will be returned.
     public static func lookup(by id: AudioObjectID) -> AudioStream? {
-        var instance = AudioObjectPool.instancePool.object(forKey: NSNumber(value: UInt(id))) as? AudioStream
+        var instance = AudioObjectPool.object(forKey: id) as? AudioStream
 
         if instance == nil {
             instance = AudioStream(id: id)
@@ -275,7 +279,25 @@ public final class AudioStream: AudioObject {
         return instance
     }
   
-  static public var register = false
+    private static let registerLock = NSLock()
+    private static var _register = false
+    static public var register: Bool {
+        get {
+            registerLock.lock()
+            defer { registerLock.unlock() }
+            return _register
+        }
+        set {
+            registerLock.lock()
+            _register = newValue
+            registerLock.unlock()
+            if newValue {
+                for stream in AudioObjectPool.allStreams() {
+                    stream.registerForNotificationsIfNeeded()
+                }
+            }
+        }
+    }
 
     /// Initializes an `AudioStream` by providing a valid `AudioObjectID` referencing an existing audio stream.
     private init?(id: AudioObjectID) {
@@ -283,15 +305,15 @@ public final class AudioStream: AudioObject {
 
         guard owningObject != nil else { return nil }
 
-      if AudioStream.register {
-        registerForNotifications()
-      }
-        AudioObjectPool.instancePool.setObject(self, forKey: NSNumber(value: UInt(objectID)))
+        AudioObjectPool.setObject(self, forKey: objectID)
+        if AudioStream.register {
+            registerForNotificationsIfNeeded()
+        }
     }
 
     deinit {
         unregisterForNotifications()
-        AudioObjectPool.instancePool.removeObject(forKey: NSNumber(value: UInt(objectID)))
+        AudioObjectPool.removeObject(forKey: objectID, ifIdenticalTo: self)
     }
 
     /// All the available physical formats for this audio stream matching the current physical format's sample rate.
@@ -308,8 +330,8 @@ public final class AudioStream: AudioObject {
         guard let physicalFormats = availablePhysicalFormats, let physicalFormat = physicalFormat else { return nil }
 
         var filteredFormats = physicalFormats.filter { (format) -> Bool in
-            format.mSampleRateRange.mMinimum >= physicalFormat.mSampleRate &&
-                format.mSampleRateRange.mMaximum <= physicalFormat.mSampleRate
+            format.mSampleRateRange.mMinimum <= physicalFormat.mSampleRate &&
+                format.mSampleRateRange.mMaximum >= physicalFormat.mSampleRate
         }.map { $0.mFormat }
 
         if !includeNonMixable {
@@ -333,8 +355,8 @@ public final class AudioStream: AudioObject {
         guard let virtualFormats = availableVirtualFormats, let virtualFormat = virtualFormat else { return nil }
 
         var filteredFormats = virtualFormats.filter { (format) -> Bool in
-            format.mSampleRateRange.mMinimum >= virtualFormat.mSampleRate &&
-                format.mSampleRateRange.mMaximum <= virtualFormat.mSampleRate
+            format.mSampleRateRange.mMinimum <= virtualFormat.mSampleRate &&
+                format.mSampleRateRange.mMaximum >= virtualFormat.mSampleRate
         }.map { $0.mFormat }
 
         if !includeNonMixable {
@@ -396,7 +418,18 @@ public final class AudioStream: AudioObject {
 
     // MARK: - Notification Book-keeping
 
+    private func registerForNotificationsIfNeeded() {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+        if !isRegisteredForNotifications {
+            registerForNotifications()
+        }
+    }
+
     private func registerForNotifications() {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+
         if isRegisteredForNotifications {
             unregisterForNotifications()
         }
@@ -417,6 +450,9 @@ public final class AudioStream: AudioObject {
     }
 
     private func unregisterForNotifications() {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+
         guard isRegisteredForNotifications else { return }
 
         var address = AudioObjectPropertyAddress(
@@ -431,7 +467,7 @@ public final class AudioStream: AudioObject {
             log("Error on AudioObjectRemovePropertyListenerBlock: \(err)")
         }
 
-        isRegisteredForNotifications = noErr != err
+        isRegisteredForNotifications = false
     }
 }
 

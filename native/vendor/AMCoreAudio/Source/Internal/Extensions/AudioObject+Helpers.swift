@@ -49,13 +49,24 @@ extension AudioObject {
         let sizeStatus = getPropertyDataSize(objectID, address: address, qualifierDataSize: qualifierDataSize, qualifierData: &qualifierData, andSize: &size)
 
         if noErr == sizeStatus {
-            value = [T](repeating: defaultValue, count: Int(size) / MemoryLayout<T>.size)
+            let count = Int(size) / MemoryLayout<T>.size
+            if count == 0 {
+                value = []
+                return noErr
+            }
+            value = [T](repeating: defaultValue, count: count)
         } else {
             return sizeStatus
         }
 
         var theAddress = address
         let status = AudioObjectGetPropertyData(objectID, &theAddress, qualifierDataSize ?? UInt32(0), &qualifierData, &size, &value)
+        if noErr == status {
+            let returnedCount = Int(size) / MemoryLayout<T>.size
+            if returnedCount < value.count {
+                value.removeLast(value.count - returnedCount)
+            }
+        }
 
         return status
     }
@@ -65,13 +76,24 @@ extension AudioObject {
         let sizeStatus = getPropertyDataSize(objectID, address: address, qualifierDataSize: qualifierDataSize, qualifierData: &qualifierData, andSize: &size)
 
         if noErr == sizeStatus {
-            value = [T](repeating: defaultValue, count: Int(size) / MemoryLayout<T>.size)
+            let count = Int(size) / MemoryLayout<T>.size
+            if count == 0 {
+                value = []
+                return noErr
+            }
+            value = [T](repeating: defaultValue, count: count)
         } else {
             return sizeStatus
         }
 
         var theAddress = address
         let status = AudioObjectGetPropertyData(objectID, &theAddress, qualifierDataSize ?? UInt32(0), &qualifierData, &size, &value)
+        if noErr == status {
+            let returnedCount = Int(size) / MemoryLayout<T>.size
+            if returnedCount < value.count {
+                value.removeLast(value.count - returnedCount)
+            }
+        }
 
         return status
     }
@@ -170,6 +192,13 @@ extension AudioObject {
         }
     }
 
+    func isPropertySettable(address: AudioObjectPropertyAddress) -> Bool {
+        var theAddress = address
+        var isSettable = DarwinBoolean(false)
+        let status = AudioObjectIsPropertySettable(self.objectID, &theAddress, &isSettable)
+        return noErr == status && isSettable.boolValue
+    }
+
     // getProperty with default value
     func getProperty<T>(address: AudioObjectPropertyAddress, defaultValue: T) -> T? {
         var value = defaultValue
@@ -188,13 +217,12 @@ extension AudioObject {
     }
 
     func getProperty(address: AudioObjectPropertyAddress, defaultValue: CFString) -> String? {
-        var value = defaultValue
-        let status = getPropertyData(address, andValue: &value)
+        var valueRef: Unmanaged<CFString>? = nil
+        let status = getPropertyData(address, andValue: &valueRef)
 
         switch status {
         case noErr:
-
-            return value as String
+            return valueRef?.takeRetainedValue() as String?
 
         default:
 

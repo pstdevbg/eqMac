@@ -16,55 +16,62 @@ public final class AudioHardware {
     /// Returns a singleton `AudioHardware` instance.
     public static let sharedInstance = AudioHardware()
 
+    private let lock = NSRecursiveLock()
     private var allKnownDevices = [AudioDevice]()
     private var isRegisteredForNotifications = false
 
 
-    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { [weak self] (_, inAddresses) -> Void in
-        let address = inAddresses.pointee
+    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { [weak self] (inNumberAddresses, inAddresses) -> Void in
+        guard let strongSelf = self else { return }
         let notificationCenter = NotificationCenter.defaultCenter
 
-        switch address.mSelector {
-        case kAudioObjectPropertyOwnedObjects:
-            // Get the latest device list
-            let latestDeviceList = AudioDevice.allDevices()
+        for i in 0 ..< Int(inNumberAddresses) {
+            let address = inAddresses[i]
 
-            let addedDevices = latestDeviceList.filter { (audioDevice) -> Bool in
-                !(self?.allKnownDevices.contains { $0 == audioDevice } ?? false)
-            }
+            switch address.mSelector {
+            case kAudioObjectPropertyOwnedObjects:
+                // Get the latest device list
+                let latestDeviceList = AudioDevice.allDevices()
 
-            let removedDevices = self?.allKnownDevices.filter { (audioDevice) -> Bool in
-                !(latestDeviceList.contains { $0 == audioDevice })
-            } ?? []
+                strongSelf.lock.lock()
+                let addedDevices = latestDeviceList.filter { (audioDevice) -> Bool in
+                    !strongSelf.allKnownDevices.contains { $0 == audioDevice }
+                }
 
-            // Add new devices
-            for device in addedDevices {
-                self?.add(device: device)
-            }
+                let removedDevices = strongSelf.allKnownDevices.filter { (audioDevice) -> Bool in
+                    !latestDeviceList.contains { $0 == audioDevice }
+                }
 
-            // Remove old devices
-            for device in removedDevices {
-                self?.remove(device: device)
-            }
+                // Add new devices
+                for device in addedDevices {
+                    strongSelf.addLocked(device: device)
+                }
 
-            notificationCenter.publish(AudioHardwareEvent.deviceListChanged(
-                addedDevices: addedDevices,
-                removedDevices: removedDevices
-            ))
-        case kAudioHardwarePropertyDefaultInputDevice:
-            if let audioDevice = AudioDevice.defaultInputDevice() {
-                notificationCenter.publish(AudioHardwareEvent.defaultInputDeviceChanged(audioDevice: audioDevice))
+                // Remove old devices
+                for device in removedDevices {
+                    strongSelf.removeLocked(device: device)
+                }
+                strongSelf.lock.unlock()
+
+                notificationCenter.publish(AudioHardwareEvent.deviceListChanged(
+                    addedDevices: addedDevices,
+                    removedDevices: removedDevices
+                ))
+            case kAudioHardwarePropertyDefaultInputDevice:
+                if let audioDevice = AudioDevice.defaultInputDevice() {
+                    notificationCenter.publish(AudioHardwareEvent.defaultInputDeviceChanged(audioDevice: audioDevice))
+                }
+            case kAudioHardwarePropertyDefaultOutputDevice:
+                if let audioDevice = AudioDevice.defaultOutputDevice() {
+                    notificationCenter.publish(AudioHardwareEvent.defaultOutputDeviceChanged(audioDevice: audioDevice))
+                }
+            case kAudioHardwarePropertyDefaultSystemOutputDevice:
+                if let audioDevice = AudioDevice.defaultSystemOutputDevice() {
+                    notificationCenter.publish(AudioHardwareEvent.defaultSystemOutputDeviceChanged(audioDevice: audioDevice))
+                }
+            default:
+                break
             }
-        case kAudioHardwarePropertyDefaultOutputDevice:
-            if let audioDevice = AudioDevice.defaultOutputDevice() {
-                notificationCenter.publish(AudioHardwareEvent.defaultOutputDeviceChanged(audioDevice: audioDevice))
-            }
-        case kAudioHardwarePropertyDefaultSystemOutputDevice:
-            if let audioDevice = AudioDevice.defaultSystemOutputDevice() {
-                notificationCenter.publish(AudioHardwareEvent.defaultSystemOutputDeviceChanged(audioDevice: audioDevice))
-            }
-        default:
-            break
         }
     }
 
@@ -87,35 +94,43 @@ public final class AudioHardware {
     public func enableDeviceMonitoring() {
         registerForNotifications()
 
-        for device in AudioDevice.allDevices() {
-            add(device: device)
+        let devices = AudioDevice.allDevices()
+        lock.lock()
+        for device in devices {
+            addLocked(device: device)
         }
+        lock.unlock()
     }
 
     /// Disables device monitoring.
     ///
     /// - SeeAlso: `enableDeviceMonitoring()`
     public func disableDeviceMonitoring() {
-        for device in allKnownDevices {
-            remove(device: device)
-        }
+        lock.lock()
+        allKnownDevices.removeAll()
+        lock.unlock()
 
         unregisterForNotifications()
     }
 
     // MARK: - Private Functions
 
-    private func add(device: AudioDevice) {
-        allKnownDevices.append(device)
+    private func addLocked(device: AudioDevice) {
+        if !allKnownDevices.contains(where: { $0 == device }) {
+            allKnownDevices.append(device)
+        }
     }
 
-    private func remove(device: AudioDevice) {
+    private func removeLocked(device: AudioDevice) {
         allKnownDevices.removeAll { $0 == device }
     }
 
     // MARK: - Notification Book-keeping
 
     private func registerForNotifications() {
+        lock.lock()
+        defer { lock.unlock() }
+
         if isRegisteredForNotifications {
             unregisterForNotifications()
         }
@@ -137,6 +152,9 @@ public final class AudioHardware {
     }
 
     private func unregisterForNotifications() {
+        lock.lock()
+        defer { lock.unlock() }
+
         guard isRegisteredForNotifications else { return }
 
         var address = AudioObjectPropertyAddress(
@@ -152,6 +170,6 @@ public final class AudioHardware {
             log("Error on AudioObjectRemovePropertyListenerBlock: \(err)")
         }
 
-        isRegisteredForNotifications = noErr != err
+        isRegisteredForNotifications = false
     }
 }

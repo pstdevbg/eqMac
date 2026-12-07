@@ -22,84 +22,67 @@ public final class AudioDevice: AudioObject {
     /// - Returns: The cached device name.
     private(set) var cachedDeviceName: String!
     
+    private let registrationLock = NSRecursiveLock()
     private var isRegisteredForNotifications = false
     
-    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { [weak self] (_, inAddresses) -> Void in
-        let address = inAddresses.pointee
+    private lazy var propertyListenerBlock: AudioObjectPropertyListenerBlock = { [weak self] (inNumberAddresses, inAddresses) -> Void in
+        guard let strongSelf = self else { return }
         let notificationCenter = NotificationCenter.defaultCenter
-        
-        switch address.mSelector {
-        case kAudioDevicePropertyNominalSampleRate:
-            if let strongSelf = self {
+
+        for i in 0 ..< Int(inNumberAddresses) {
+            let address = inAddresses[i]
+
+            switch address.mSelector {
+            case kAudioDevicePropertyNominalSampleRate:
                 notificationCenter.publish(AudioDeviceEvent.nominalSampleRateDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyAvailableNominalSampleRates:
-            if let strongSelf = self {
+            case kAudioDevicePropertyAvailableNominalSampleRates:
                 notificationCenter.publish(AudioDeviceEvent.availableNominalSampleRatesDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyClockSource:
-            if let strongSelf = self {
+            case kAudioDevicePropertyClockSource:
                 notificationCenter.publish(AudioDeviceEvent.clockSourceDidChange(
                     audioDevice: strongSelf
                 ))
-            }
-        case kAudioObjectPropertyName:
-            if let strongSelf = self {
+            case kAudioObjectPropertyName:
                 notificationCenter.publish(AudioDeviceEvent.nameDidChange(audioDevice: strongSelf))
-            }
-        case kAudioObjectPropertyOwnedObjects:
-            if let strongSelf = self {
+            case kAudioObjectPropertyOwnedObjects:
                 notificationCenter.publish(AudioDeviceEvent.listDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyVolumeScalar:
-            if let strongSelf = self, let direction = direction(to: address.mScope) {
-                notificationCenter.publish(AudioDeviceEvent.volumeDidChange(
-                    audioDevice: strongSelf,
-                    channel: address.mElement,
-                    direction: direction
-                ))
-            }
-        case kAudioDevicePropertyMute:
-            if let strongSelf = self, let direction = direction(to: address.mScope) {
-                notificationCenter.publish(AudioDeviceEvent.muteDidChange(
-                    audioDevice: strongSelf,
-                    channel: address.mElement,
-                    direction: direction
-                ))
-            }
-        case kAudioDevicePropertyDeviceIsAlive:
-            if let strongSelf = self {
+            case kAudioDevicePropertyVolumeScalar:
+                if let direction = direction(to: address.mScope) {
+                    notificationCenter.publish(AudioDeviceEvent.volumeDidChange(
+                        audioDevice: strongSelf,
+                        channel: address.mElement,
+                        direction: direction
+                    ))
+                }
+            case kAudioDevicePropertyMute:
+                if let direction = direction(to: address.mScope) {
+                    notificationCenter.publish(AudioDeviceEvent.muteDidChange(
+                        audioDevice: strongSelf,
+                        channel: address.mElement,
+                        direction: direction
+                    ))
+                }
+            case kAudioDevicePropertyDeviceIsAlive:
                 notificationCenter.publish(AudioDeviceEvent.isAliveDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyDeviceIsRunning:
-            if let strongSelf = self {
+            case kAudioDevicePropertyDeviceIsRunning:
                 notificationCenter.publish(AudioDeviceEvent.isRunningDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyDeviceIsRunningSomewhere:
-            if let strongSelf = self {
+            case kAudioDevicePropertyDeviceIsRunningSomewhere:
                 notificationCenter.publish(AudioDeviceEvent.isRunningSomewhereDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyJackIsConnected:
-            if let strongSelf = self {
+            case kAudioDevicePropertyJackIsConnected:
                 notificationCenter.publish(AudioDeviceEvent.isJackConnectedDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyPreferredChannelsForStereo:
-            if let strongSelf = self {
+            case kAudioDevicePropertyPreferredChannelsForStereo:
                 notificationCenter.publish(AudioDeviceEvent.preferredChannelsForStereoDidChange(audioDevice: strongSelf))
-            }
-        case kAudioDevicePropertyHogMode:
-            if let strongSelf = self {
+            case kAudioDevicePropertyHogMode:
                 notificationCenter.publish(AudioDeviceEvent.hogModeDidChange(audioDevice: strongSelf))
+                // Unhandled cases beyond this point
+            case kAudioDevicePropertyBufferFrameSize:
+                fallthrough
+            case kAudioDevicePropertyPlayThru:
+                fallthrough
+            case kAudioDevicePropertyDataSource:
+                fallthrough
+            default:
+                break
             }
-            // Unhandled cases beyond this point
-        case kAudioDevicePropertyBufferFrameSize:
-            fallthrough
-        case kAudioDevicePropertyPlayThru:
-            fallthrough
-        case kAudioDevicePropertyDataSource:
-            fallthrough
-        default:
-            break
         }
     }
     
@@ -114,18 +97,36 @@ public final class AudioDevice: AudioObject {
         guard owningObject != nil else { return nil }
         
         cachedDeviceName = getDeviceName()
+        AudioObjectPool.setObject(self, forKey: objectID)
         if AudioDevice.register {
-            registerForNotifications()
+            registerForNotificationsIfNeeded()
         }
-        AudioObjectPool.instancePool.setObject(self, forKey: NSNumber(value: UInt(objectID)))
     }
     
     deinit {
         unregisterForNotifications()
-        AudioObjectPool.instancePool.removeObject(forKey: NSNumber(value: UInt(objectID)))
+        AudioObjectPool.removeObject(forKey: objectID, ifIdenticalTo: self)
     }
     
-    static public var register = false
+    private static let registerLock = NSLock()
+    private static var _register = false
+    static public var register: Bool {
+        get {
+            registerLock.lock()
+            defer { registerLock.unlock() }
+            return _register
+        }
+        set {
+            registerLock.lock()
+            _register = newValue
+            registerLock.unlock()
+            if newValue {
+                for device in AudioObjectPool.allDevices() {
+                    device.registerForNotificationsIfNeeded()
+                }
+            }
+        }
+    }
     
     // MARK: - Class Functions
     
@@ -135,7 +136,7 @@ public final class AudioDevice: AudioObject {
     ///
     /// - Note: If identifier is not valid, `nil` will be returned.
     public static func lookup(by id: AudioObjectID) -> AudioDevice? {
-        var instance = AudioObjectPool.instancePool.object(forKey: NSNumber(value: UInt(id))) as? AudioDevice
+        var instance = AudioObjectPool.object(forKey: id) as? AudioDevice
         
         if instance == nil {
             instance = AudioDevice(id: id)
@@ -902,10 +903,10 @@ public final class AudioDevice: AudioObject {
         let selector = kAudioHardwareServiceDeviceProperty_VirtualMasterVolume
 #endif
         
-        guard validAddress(selector: selector,
-                           scope: scope(direction: direction)) != nil else { return false }
+        guard let address = validAddress(selector: selector,
+                                         scope: scope(direction: direction)) else { return false }
         
-        return true
+        return isPropertySettable(address: address)
     }
     
     /// Sets the virtual master volume for a given direction.
@@ -1117,16 +1118,16 @@ public final class AudioDevice: AudioObject {
     ///
     /// - Returns: *(optional)* A `String` with the data source name.
     public func dataSourceName(dataSourceID: UInt32, direction: Direction) -> String? {
-        var name: CFString = "" as CFString
+        var nameRef: Unmanaged<CFString>? = nil
         var mDataSourceID = dataSourceID
         
         let status: OSStatus = withUnsafeMutablePointer(to: &mDataSourceID) { (mDataSourceIDPtr) in
-            withUnsafeMutablePointer(to: &name) { (namePtr) in
+            withUnsafeMutablePointer(to: &nameRef) { (namePtr) in
                 var translation = AudioValueTranslation(
                     mInputData: mDataSourceIDPtr,
                     mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
                     mOutputData: namePtr,
-                    mOutputDataSize: UInt32(MemoryLayout<CFString>.size)
+                    mOutputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
                 )
                 
                 let address = AudioObjectPropertyAddress(
@@ -1139,7 +1140,8 @@ public final class AudioDevice: AudioObject {
             }
         }
         
-        return noErr == status ? (name as String) : nil
+        guard noErr == status, let cfName = nameRef?.takeRetainedValue() else { return nil }
+        return cfName as String
     }
     
     // MARK: - 𝍄 Clock Source Functions
@@ -1198,16 +1200,16 @@ public final class AudioDevice: AudioObject {
     ///
     /// - Returns: *(optional)* A `String` with the source clock name.
     public func clockSourceName(clockSourceID: UInt32) -> String? {
-        var name: CFString = "" as CFString
+        var nameRef: Unmanaged<CFString>? = nil
         var mClockSourceID = clockSourceID
         
         let status: OSStatus = withUnsafeMutablePointer(to: &mClockSourceID) { (mClockSourceIDPtr) in
-            withUnsafeMutablePointer(to: &name) { (namePtr) in
+            withUnsafeMutablePointer(to: &nameRef) { (namePtr) in
                 var translation = AudioValueTranslation(
                     mInputData: mClockSourceIDPtr,
                     mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
                     mOutputData: namePtr,
-                    mOutputDataSize: UInt32(MemoryLayout<CFString>.size)
+                    mOutputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
                 )
                 
                 let address = AudioObjectPropertyAddress(
@@ -1220,7 +1222,8 @@ public final class AudioDevice: AudioObject {
             }
         }
         
-        return noErr == status ? (name as String) : nil
+        guard noErr == status, let cfName = nameRef?.takeRetainedValue() else { return nil }
+        return cfName as String
     }
     
     /// Sets the clock source for this audio device.
@@ -1284,7 +1287,7 @@ public final class AudioDevice: AudioObject {
         guard let address = validAddress(selector: kAudioDevicePropertyHogMode,
                                          scope: kAudioObjectPropertyScopeWildcard) else { return false }
         
-        return setProperty(address: address, value: 0)
+        return setProperty(address: address, value: pid_t(0))
     }
     
     /// Attempts to set the `pid` that currently owns exclusive access to the
@@ -1392,7 +1395,18 @@ public final class AudioDevice: AudioObject {
     
     // MARK: - Notification Book-keeping
     
+    private func registerForNotificationsIfNeeded() {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+        if !isRegisteredForNotifications {
+            registerForNotifications()
+        }
+    }
+
     private func registerForNotifications() {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+
         if isRegisteredForNotifications {
             unregisterForNotifications()
         }
@@ -1413,7 +1427,10 @@ public final class AudioDevice: AudioObject {
     }
     
     private func unregisterForNotifications() {
-        guard isAlive(), isRegisteredForNotifications else { return }
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+
+        guard isRegisteredForNotifications else { return }
         
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertySelectorWildcard,
@@ -1427,7 +1444,7 @@ public final class AudioDevice: AudioObject {
             log("Error on AudioObjectRemovePropertyListenerBlock: \(err)")
         }
         
-        isRegisteredForNotifications = noErr != err
+        isRegisteredForNotifications = false
     }
 }
 
