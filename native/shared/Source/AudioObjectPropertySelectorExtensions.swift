@@ -9,7 +9,11 @@ extension AudioObjectPropertySelector {
   }
   
   public var code: String {
-    return String(bytes: withUnsafeBytes(of: self.bigEndian, Array.init), encoding: .utf8)!
+    let bytes = withUnsafeBytes(of: self.bigEndian, Array.init)
+    if let str = String(bytes: bytes, encoding: .utf8) {
+      return str
+    }
+    return String(format: "0x%08X", self)
   }
 }
 

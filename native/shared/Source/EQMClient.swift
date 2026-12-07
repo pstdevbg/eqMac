@@ -13,27 +13,31 @@ public class EQMClient {
   public var clientId: UInt32
   public var processId: pid_t
   public var bundleId: String?
+  public var volume: Float
 
   public init (clientId: UInt32, processId: pid_t, bundleId: String? = nil, volume: Float = 1) {
     self.clientId = clientId
     self.processId = processId
     self.bundleId = bundleId
+    self.volume = volume
   }
 
   public init (from clientInfo: AudioServerPlugInClientInfo) {
     clientId = clientInfo.mClientID
     processId = clientInfo.mProcessID
     bundleId = clientInfo.mBundleID?.takeUnretainedValue() as String?
+    volume = 1
   }
 
   public var dictionary: [String: Any] {
     var dict = [
       "clientId": clientId,
       "processId": processId,
+      "volume": volume,
     ] as [String : Any]
 
-    if bundleId != nil {
-      dict["bundleId"] = bundleId!
+    if let bundleId = bundleId {
+      dict["bundleId"] = bundleId
     }
 
     return dict

@@ -132,8 +132,8 @@ extension Double: FloatRepresentable, Int64Representable, UInt64Representable {
 }
 
 extension Comparable {
-  public func clamp <T: Comparable> (min minimum: T, max maximum: T) -> T {
-    return min(maximum, max(minimum, self as! T))
+  public func clamp (min minimum: Self, max maximum: Self) -> Self {
+    return Swift.min(maximum, Swift.max(minimum, self))
   }
 }
 
