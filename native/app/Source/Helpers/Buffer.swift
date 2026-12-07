@@ -9,15 +9,32 @@
 import Foundation
 import CoreAudio
 
-func makeBufferSilent(_ ioData: UnsafeMutableAudioBufferListPointer) {
-    for buf in ioData {
-        memset(buf.mData, 0, Int(buf.mDataByteSize))
-    }
+func makeBufferSilent (_ ioData: UnsafeMutableAudioBufferListPointer) {
+  for buf in ioData {
+    guard let data = buf.mData, buf.mDataByteSize > 0 else { continue }
+    memset(data, 0, Int(buf.mDataByteSize))
+  }
 }
 
 func bufferSilencePercent (_ ioData: UnsafeMutablePointer<AudioBufferList>) -> Double {
-  let audioBufferListPtr = UnsafeMutableAudioBufferListPointer(ioData).unsafeMutablePointer.pointee
-  let data = Data(bytes: audioBufferListPtr.mBuffers.mData!, count: Int(audioBufferListPtr.mBuffers.mDataByteSize))
-  let base64 = data.base64EncodedString()
-  return Double(100 * base64.filter { $0 == "A" }.count / (base64.count - 1))
+  let bufferList = UnsafeMutableAudioBufferListPointer(ioData)
+  let sampleStride = MemoryLayout<Float>.stride
+  var totalSamples = 0
+  var silentSamples = 0
+
+  for buf in bufferList {
+    guard let data = buf.mData, buf.mDataByteSize > 0 else { continue }
+    let count = Int(buf.mDataByteSize) / sampleStride
+    guard count > 0 else { continue }
+    let samples = data.assumingMemoryBound(to: Float.self)
+    for i in 0 ..< count {
+      if samples[i] == 0 {
+        silentSamples += 1
+      }
+    }
+    totalSamples += count
+  }
+
+  guard totalSamples > 0 else { return 100.0 }
+  return (Double(silentSamples) / Double(totalSamples)) * 100.0
 }

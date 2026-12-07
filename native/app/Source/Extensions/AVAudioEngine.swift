@@ -13,26 +13,34 @@ import AudioToolbox
 
 extension AVAudioEngine {
   func setInputDevice (_ device: AudioDevice) {
+    guard let audioUnit = inputNode.audioUnit else {
+      Console.log("Failed to set input device: inputNode.audioUnit is nil")
+      return
+    }
     var id = device.id
     checkErr(
       AudioUnitSetProperty(
-        inputNode.audioUnit!,
+        audioUnit,
         kAudioOutputUnitProperty_CurrentDevice,
-        kAudioUnitScope_Input,
+        kAudioUnitScope_Global,
         0,
         &id,
         UInt32(MemoryLayout<AudioDeviceID>.size)
       )
     )
   }
-  
+
   func setOutputDevice (_ device: AudioDevice) {
+    guard let audioUnit = outputNode.audioUnit else {
+      Console.log("Failed to set output device: outputNode.audioUnit is nil")
+      return
+    }
     var id = device.id
     checkErr(
       AudioUnitSetProperty(
-        outputNode.audioUnit!,
+        audioUnit,
         kAudioOutputUnitProperty_CurrentDevice,
-        kAudioUnitScope_Output,
+        kAudioUnitScope_Global,
         0,
         &id,
         UInt32(MemoryLayout<AudioDeviceID>.size)
