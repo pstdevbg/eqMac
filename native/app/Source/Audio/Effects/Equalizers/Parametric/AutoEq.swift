@@ -34,6 +34,10 @@ class AutoEq {
 
   private static var entries: [AutoEqEntry]?
   private static let queue = DispatchQueue(label: "eqMac.AutoEq")
+  private static var isLoading = false
+  private static var isCurrentLoadForceRefresh = false
+  private static var pendingCompletions: [(Result<[AutoEqEntry], Error>) -> Void] = []
+  private static var queuedForceRefreshCompletions: [(Result<[AutoEqEntry], Error>) -> Void] = []
 
   static var cacheDirectory: URL {
     let dir = Application.supportPath.appendingPathComponent("AutoEq", isDirectory: true)
@@ -45,27 +49,89 @@ class AutoEq {
 
   static func getEntries (forceRefresh: Bool = false, _ completion: @escaping (Result<[AutoEqEntry], Error>) -> Void) {
     queue.async {
-      if !forceRefresh, let entries = entries {
-        return completion(.success(entries))
+      if !forceRefresh, !isLoading, let entries = entries {
+        completion(.success(entries))
+        return
       }
-      let group = DispatchGroup()
-      var index: Result<String, Error>!
-      var manufacturers: Result<String, Error>!
-      group.enter()
-      cachedText(url: indexURL, file: "INDEX.md", forceRefresh: forceRefresh) { index = $0; group.leave() }
-      group.enter()
-      cachedText(url: manufacturersURL, file: "manufacturers.tsv", forceRefresh: forceRefresh) { manufacturers = $0; group.leave() }
-      group.wait()
 
+      if isLoading {
+        if forceRefresh && !isCurrentLoadForceRefresh {
+          queuedForceRefreshCompletions.append(completion)
+        } else {
+          pendingCompletions.append(completion)
+        }
+        return
+      }
+
+      isLoading = true
+      isCurrentLoadForceRefresh = forceRefresh
+      pendingCompletions.append(completion)
+      loadEntries(forceRefresh: forceRefresh, allowCacheRetry: !forceRefresh)
+    }
+  }
+
+  private static func finishLoading (with result: Result<[AutoEqEntry], Error>) {
+    let completions = pendingCompletions
+    pendingCompletions.removeAll()
+
+    if !queuedForceRefreshCompletions.isEmpty {
+      pendingCompletions = queuedForceRefreshCompletions
+      queuedForceRefreshCompletions.removeAll()
+      isCurrentLoadForceRefresh = true
+      loadEntries(forceRefresh: true, allowCacheRetry: false)
+    } else {
+      isLoading = false
+      isCurrentLoadForceRefresh = false
+    }
+
+    for completion in completions {
+      completion(result)
+    }
+  }
+
+  private static func loadEntries (
+    forceRefresh: Bool,
+    allowCacheRetry: Bool
+  ) {
+    let group = DispatchGroup()
+    var indexResult: Result<(text: String, fromCache: Bool), Error>?
+    var manufacturersResult: Result<(text: String, fromCache: Bool), Error>?
+
+    group.enter()
+    cachedText(url: indexURL, file: "INDEX.md", forceRefresh: forceRefresh) { result in
+      queue.async {
+        indexResult = result
+        group.leave()
+      }
+    }
+
+    group.enter()
+    cachedText(url: manufacturersURL, file: "manufacturers.tsv", forceRefresh: forceRefresh) { result in
+      queue.async {
+        manufacturersResult = result
+        group.leave()
+      }
+    }
+
+    group.notify(queue: queue) {
       do {
-        let parsed = parseIndex(try index.get(), manufacturers: parseManufacturers(try manufacturers.get()))
+        let index = try (indexResult ?? .failure("The AutoEq index could not be read.")).get()
+        let manufacturers = try (manufacturersResult ?? .failure("The AutoEq manufacturers list could not be read.")).get()
+        let parsed = parseIndex(index.text, manufacturers: parseManufacturers(manufacturers.text))
         if parsed.isEmpty {
+          if allowCacheRetry && (index.fromCache || manufacturers.fromCache) {
+            Console.log("AutoEq: cached index failed to parse, removing corrupt cache and retrying download")
+            removeCacheFile("INDEX.md")
+            removeCacheFile("manufacturers.tsv")
+            loadEntries(forceRefresh: true, allowCacheRetry: false)
+            return
+          }
           throw "The AutoEq index could not be read."
         }
         entries = parsed
-        completion(.success(parsed))
+        finishLoading(with: .success(parsed))
       } catch {
-        completion(.failure(error))
+        finishLoading(with: .failure(error))
       }
     }
   }
@@ -123,12 +189,43 @@ class AutoEq {
 
   // MARK: - Presets
 
+  private static func isValidRelativePath (_ path: String) -> Bool {
+    guard !path.isEmpty else { return false }
+    if path.hasPrefix("/") || path.hasPrefix("\\") { return false }
+    if path.contains("://") || path.contains("\\") || path.contains("?") || path.contains("#") { return false }
+    if path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) { return false }
+
+    let components = path.split(separator: "/", omittingEmptySubsequences: false)
+    if components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+      return false
+    }
+    return true
+  }
+
   static func fetchParametricEQ (path: String, _ completion: @escaping (Result<ParametricEQText.Parsed, Error>) -> Void) {
+    guard isValidRelativePath(path) else {
+      completion(.failure("Invalid AutoEq preset path."))
+      return
+    }
     let name = (path as NSString).lastPathComponent
-    let url = baseURL
-      .appendingPathComponent("results")
+    guard !name.isEmpty, name != ".", name != ".." else {
+      completion(.failure("Invalid AutoEq preset path."))
+      return
+    }
+
+    let resultsBase = baseURL.appendingPathComponent("results")
+    let url = resultsBase
       .appendingPathComponent(path)
       .appendingPathComponent("\(name) ParametricEQ.txt")
+
+    let normalizedBase = resultsBase.standardized.path + "/"
+    guard url.host == baseURL.host,
+          url.scheme == baseURL.scheme,
+          url.standardized.path.hasPrefix(normalizedBase) else {
+      completion(.failure("Invalid AutoEq preset path."))
+      return
+    }
+
     download(url) { result in
       completion(Result { try ParametricEQText.parse(try result.get()) })
     }
@@ -186,23 +283,42 @@ class AutoEq {
 
   // MARK: - Networking
 
-  private static func cachedText (url: URL, file: String, forceRefresh: Bool, _ completion: @escaping (Result<String, Error>) -> Void) {
+  private static func removeCacheFile (_ file: String) {
     let cacheFile = cacheDirectory.appendingPathComponent(file)
-    let cached = try? String(contentsOf: cacheFile, encoding: .utf8)
+    try? FileManager.default.removeItem(at: cacheFile)
+  }
+
+  private static func cachedText (
+    url: URL,
+    file: String,
+    forceRefresh: Bool,
+    _ completion: @escaping (Result<(text: String, fromCache: Bool), Error>) -> Void
+  ) {
+    let cacheFile = cacheDirectory.appendingPathComponent(file)
+    let rawCached = try? String(contentsOf: cacheFile, encoding: .utf8)
+    let cached: String? = (rawCached?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? rawCached : nil
+    if rawCached != nil && cached == nil {
+      try? FileManager.default.removeItem(at: cacheFile)
+    }
+
     let modified = (try? FileManager.default.attributesOfItem(atPath: cacheFile.path))?[.modificationDate] as? Date
     if !forceRefresh, let cached = cached, let modified = modified, Date().timeIntervalSince(modified) < cacheMaxAge {
-      return completion(.success(cached))
+      completion(.success((cached, true)))
+      return
     }
+
     download(url) { result in
       switch result {
       case .success(let text):
-        try? text.write(to: cacheFile, atomically: true, encoding: .utf8)
-        completion(.success(text))
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          try? text.write(to: cacheFile, atomically: true, encoding: .utf8)
+        }
+        completion(.success((text, false)))
       case .failure(let error):
         // Offline or GitHub unavailable: fall back to a stale cache if there is one
         if let cached = cached {
           Console.log("AutoEq: using cached \(file) after download failed: \(error.localizedDescription)")
-          completion(.success(cached))
+          completion(.success((cached, true)))
         } else {
           completion(.failure(error))
         }

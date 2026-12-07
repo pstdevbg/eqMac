@@ -94,14 +94,31 @@ class ParametricEqualizer: Equalizer, StoreSubscriber {
   // that AVAudioUnitEQ applies (RBJ Audio EQ Cookbook). Measured against the RBJ biquad response
   // this matches peak and shelf filters to within 0.01 dB at 44.1/48/96 kHz.
   static func bandwidth (q: Double, frequency: Double, sampleRate: Double) -> Float {
+    guard q.isFinite, q > 0, frequency.isFinite, frequency > 0, sampleRate.isFinite, sampleRate > 0 else {
+      return 1.0
+    }
     let w0 = 2 * Double.pi * frequency / sampleRate
+    guard w0.isFinite, w0 > 0 else {
+      return 1.0
+    }
     let octaves = 2 * asinh(1 / (2 * q)) / log(2) * sin(w0) / w0
+    guard octaves.isFinite else {
+      return 1.0
+    }
     return Float(min(max(octaves, 0.05), 5.0))
   }
 
   private func apply () {
-    globalGain = selectedPreset.preamp
-    let nyquistLimit = sampleRate * 0.49
+    let newPreamp = selectedPreset.preamp.isFinite
+      ? min(max(selectedPreset.preamp, ParametricEqualizerPreset.preampRange.lowerBound), ParametricEqualizerPreset.preampRange.upperBound)
+      : 0
+    let loweringPreamp = newPreamp < globalGain
+    if loweringPreamp {
+      globalGain = newPreamp
+    }
+
+    let effectiveSampleRate = sampleRate > 0 ? sampleRate : 48_000
+    let nyquistLimit = sampleRate > 0 ? sampleRate * 0.49 : 21_000
 
     for (index, band) in eq.bands.enumerated() {
       guard index < selectedPreset.bands.count, selectedPreset.bands[index].enabled else {
@@ -110,16 +127,26 @@ class ParametricEqualizer: Equalizer, StoreSubscriber {
         continue
       }
       let settings = selectedPreset.bands[index]
-      let frequency = min(settings.frequency, nyquistLimit)
+      let rawFreq = settings.frequency.isFinite && settings.frequency > 0 ? settings.frequency : 1_000
+      let frequency = min(max(rawFreq, ParametricEqualizerBand.frequencyRange.lowerBound), nyquistLimit)
+      let rawQ = settings.q.isFinite && settings.q > 0 ? settings.q : 0.707
+      let q = min(max(rawQ, ParametricEqualizerBand.qRange.lowerBound), ParametricEqualizerBand.qRange.upperBound)
+      let rawGain = settings.gain.isFinite ? settings.gain : 0
+      let gain = min(max(rawGain, ParametricEqualizerBand.gainRange.lowerBound), ParametricEqualizerBand.gainRange.upperBound)
+
       switch settings.type {
       case .peak: band.filterType = .parametric
       case .lowShelf: band.filterType = .resonantLowShelf
       case .highShelf: band.filterType = .resonantHighShelf
       }
       band.frequency = Float(frequency)
-      band.bandwidth = ParametricEqualizer.bandwidth(q: settings.q, frequency: frequency, sampleRate: sampleRate)
-      band.gain = Float(settings.gain)
+      band.bandwidth = ParametricEqualizer.bandwidth(q: q, frequency: frequency, sampleRate: effectiveSampleRate)
+      band.gain = Float(gain)
       band.bypass = false
+    }
+
+    if !loweringPreamp {
+      globalGain = newPreamp
     }
   }
 

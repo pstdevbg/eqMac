@@ -7,68 +7,69 @@
 //
 
 import Foundation
-import Foundation
 import SwiftyJSON
 import EmitterKit
 
 class AdvancedEqualizerDataBus: DataBus {
-  
+
   var state: AdvancedEqualizerState {
     return Application.store.state.effects.equalizers.advanced
   }
   var presetsChangedListener: EventListener<[AdvancedEqualizerPreset]>?
-  
+
   required init (route: String, bridge: Bridge) {
     super.init(
       route: route,
       bridge: bridge
     )
-    
+
     self.on(.GET, "/settings/show-default-presets") { _, _ in
       return [ "show": self.state.showDefaultPresets ]
     }
-    
+
     self.on(.POST, "/settings/show-default-presets") { data, _ in
-      let show = data["show"] as? Bool
-      if (show == nil) {
+      guard let show = data["show"] as? Bool else {
         throw "Invalid 'show' parameter. Must be a boolean."
       }
-      
-      Application.dispatchAction(AdvancedEqualizerAction.setShowDefaultPresets(show!))
-      
+
+      Application.dispatchAction(AdvancedEqualizerAction.setShowDefaultPresets(show))
+
       return "Launch on Startup has been set"
     }
-    
+
     self.on(.GET, "/presets") { _, _ in
       return JSON(AdvancedEqualizer.presets.map { $0.dictionary })
     }
-    
+
     self.on(.GET, "/presets/selected") { _, _ in
       let preset = AdvancedEqualizer.getPreset(id: self.state.selectedPresetId)
-      return JSON(preset!.dictionary)
+        ?? AdvancedEqualizer.defaultPresets.first(where: { $0.id == "flat" })!
+      return JSON(preset.dictionary)
     }
-    
+
     self.on(.POST, "/presets") { data, _ in
       let gains = try self.getGains(data)
       if let id = data["id"] as? String {
         // Update
-        if (ADVANCED_EQUALIZER_DEFAULT_PRESETS.keys.contains(id)) {
+        if AdvancedEqualizer.defaultPresets.contains(where: { $0.id == id }) {
           throw "Default Presets aren't updatable."
+        }
+        guard AdvancedEqualizer.getPreset(id: id) != nil else {
+          throw "Could not find Preset with this ID"
         }
         AdvancedEqualizer.updatePreset(id: id, gains: gains)
         let select = data["select"] as? Bool
-        if select == true {
+        if select == true || id == self.state.selectedPresetId {
           let transition = data["transition"] as? Bool
           Application.dispatchAction(AdvancedEqualizerAction.selectPreset(id, transition ?? false))
         }
         return "Advanced Equalizer Preset has been updated"
       } else {
         // Create
-        let name = data["name"] as? String
-        if (name == nil) {
+        guard let name = data["name"] as? String, !name.isEmpty else {
           throw "Invalid 'name' parameter, must be a String"
         }
-        let preset = AdvancedEqualizer.createPreset(name: name!, gains: gains)
+        let preset = AdvancedEqualizer.createPreset(name: name, gains: gains)
         let select = data["select"] as? Bool
         if select == true {
           let transition = data["transition"] as? Bool
@@ -76,86 +77,95 @@ class AdvancedEqualizerDataBus: DataBus {
         }
         return JSON(preset.dictionary)
       }
-      
     }
-    
+
     self.on(.POST, "/presets/select") { data, _ in
       let preset = try self.getPreset(data)
       Application.dispatchAction(AdvancedEqualizerAction.selectPreset(preset.id, true))
       return "Advanced Equalizer Preset has been set."
     }
-    
+
     self.on(.DELETE, "/presets") { data, _ in
       let preset = try self.getPreset(data)
-      if (preset.isDefault) {
+      if preset.isDefault {
         throw "Default Presets aren't removable."
       }
-      
+
       AdvancedEqualizer.deletePreset(preset)
       Application.dispatchAction(AdvancedEqualizerAction.selectPreset("flat", true))
       return "Advanced Equalizer Preset has been deleted."
-      
     }
-    
+
     self.on(.GET, "/presets/export") { data, res in
       File.save(extensions: ["json"]) { file in
-        if file != nil {
-          let presets = JSON(AdvancedEqualizer.userPresets.map { $0.dictionary })
-          let json = presets.rawString()!
-          do {
-            try json.write(to: file!, atomically: true, encoding: .utf8)
-            res.send(JSON("Exported \(presets.count) Presets"))
-          } catch {
-            res.error("Something went wrong")
-          }
-        } else {
+        guard let file = file else {
           res.error("Cancelled")
+          return
+        }
+        let presets = JSON(AdvancedEqualizer.userPresets.map { $0.dictionary })
+        guard let json = presets.rawString() else {
+          res.error("Something went wrong")
+          return
+        }
+        do {
+          try json.write(to: file, atomically: true, encoding: .utf8)
+          res.send(JSON("Exported \(presets.count) Presets"))
+        } catch {
+          res.error("Something went wrong")
         }
       }
       return nil
     }
-    
+
     self.on(.GET, "/presets/import") { data, res in
       File.select() { file in
-        if file == nil {
+        guard let file = file else {
           res.error("No file selected")
           return
         }
-        if file!.pathExtension != "json" {
+        if file.pathExtension.lowercased() != "json" {
           res.error("Invalid File format, must be a JSON")
           return
         }
-        
-        if let json = try? String(contentsOf: file!) {
-          let presets = JSON(parseJSON: json).arrayValue
-          var imported = 0
-          for preset in presets {
-            if let gains = preset["gains"].dictionary, let name = preset["name"].string {
-              let global = gains["global"]?.double
-              if let bands = gains["bands"]?.arrayObject as? [Double] {
-                if preset["id"].string == "manual" {
-                  AdvancedEqualizer.updatePreset(id: "manual", gains: AdvancedEqualizerPresetGains(
-                    global: global ?? 0, bands: bands
-                  ))
-                } else {
-                  _ = AdvancedEqualizer.createPreset(name: name, gains: AdvancedEqualizerPresetGains(
-                    global: global ?? 0, bands: bands
-                  ))
-                }
-                imported += 1
-              }
-            }
-          }
-          res.send(JSON("Imported \(imported) Presets"))
-        } else {
+
+        guard let json = try? String(contentsOf: file) else {
           res.error("File is not readable format.")
+          return
         }
-        
-        
+
+        let presets = JSON(parseJSON: json).arrayValue
+        let expectedBandCount = AdvancedEqualizer.frequencies.count
+        var imported = 0
+        var updatedManual = false
+        for preset in presets {
+          guard let gains = preset["gains"].dictionary,
+                let name = preset["name"].string,
+                let bands = gains["bands"]?.arrayObject as? [Double],
+                bands.count == expectedBandCount,
+                bands.allSatisfy({ $0.isFinite && (-24.0...24.0).contains($0) }) else {
+            continue
+          }
+          let global = gains["global"]?.double ?? 0
+          guard global.isFinite, (-24.0...24.0).contains(global) else {
+            continue
+          }
+          let validatedGains = AdvancedEqualizerPresetGains(global: global, bands: bands)
+          if preset["id"].string == "manual" {
+            AdvancedEqualizer.updatePreset(id: "manual", gains: validatedGains)
+            updatedManual = true
+          } else {
+            _ = AdvancedEqualizer.createPreset(name: name, gains: validatedGains)
+          }
+          imported += 1
+        }
+        if updatedManual && self.state.selectedPresetId == "manual" {
+          Application.dispatchAction(AdvancedEqualizerAction.selectPreset("manual", false))
+        }
+        res.send(JSON("Imported \(imported) Presets"))
       }
       return nil
     }
-    
+
     self.on(.GET, "/presets/import-legacy/available") { data, _ in
       return "Yes"
     }
@@ -167,25 +177,23 @@ class AdvancedEqualizerDataBus: DataBus {
       }
       return JSON("Imported \(presets.count) Presets")
     }
-    
+
     presetsChangedListener = AdvancedEqualizer.presetsChanged.on { presets in
       self.send(to: "/presets", data: JSON(AdvancedEqualizer.presets.map { $0.dictionary }))
     }
-    
   }
-  
+
   private func getPreset (_ data: JSON?) throws -> AdvancedEqualizerPreset {
-    if let id = data["id"] as? String {
-      if let preset = AdvancedEqualizer.getPreset(id: id) {
-        return preset
-      } else {
-        throw "Could not find Preset with this ID"
-      }
-    } else {
+    guard let id = data["id"] as? String else {
       throw "Please provide a preset ID"
     }
+    if let preset = AdvancedEqualizer.getPreset(id: id) {
+      return preset
+    } else {
+      throw "Could not find Preset with this ID"
+    }
   }
-  
+
   private func getGains (_ data: JSON?) throws -> AdvancedEqualizerPresetGains {
     if let gains = data["gains"] as? [String: Any] {
       if let bands = gains["bands"] as? [Double], let global = gains["global"] as? Double {
@@ -193,7 +201,10 @@ class AdvancedEqualizerDataBus: DataBus {
         if bands.count != length {
           throw "Invalid length of 'gains' parameter, must equal to " + String(length)
         }
-        if bands.first(where: { !(-24.0...24.0).contains($0) }) != nil {
+        if !global.isFinite || !(-24.0...24.0).contains(global) {
+          throw "Invalid value in 'global' gain parameter, must be between -24.0 and 24.0"
+        }
+        if bands.first(where: { !$0.isFinite || !(-24.0...24.0).contains($0) }) != nil {
           throw "Invalid value in 'gains' parameter, must between -24.0 and 24.0"
         }
         return AdvancedEqualizerPresetGains(global: global, bands: bands)

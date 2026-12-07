@@ -79,21 +79,53 @@ struct ParametricEQText {
       }
 
       if let match = preampRegex.firstMatch(in: line, range: range) {
-        preamp = Double(group(match, 1)!) ?? 0
+        guard let rawStr = group(match, 1), let rawPreamp = Double(rawStr), rawPreamp.isFinite else {
+          throw "Invalid Preamp value in '\(line)'."
+        }
+        preamp = min(max(rawPreamp, ParametricEqualizerPreset.preampRange.lowerBound), ParametricEqualizerPreset.preampRange.upperBound)
         continue
       }
 
       guard let match = filterRegex.firstMatch(in: line, range: range) else { continue }
-      let code = group(match, 2)!
+      guard let stateStr = group(match, 1), let code = group(match, 2), let freqStr = group(match, 3) else {
+        continue
+      }
       guard let type = filterType(from: code) else {
         throw "Unsupported filter type '\(code)'. Only peak (PK) and shelf (LSC/HSC) filters are supported."
       }
+      guard let rawFrequency = Double(freqStr), rawFrequency.isFinite, rawFrequency > 0 else {
+        throw "Invalid filter frequency '\(freqStr)'. Must be a positive number."
+      }
+      let frequency = min(max(rawFrequency, ParametricEqualizerBand.frequencyRange.lowerBound), ParametricEqualizerBand.frequencyRange.upperBound)
+
+      let rawGain: Double
+      if let gainStr = group(match, 4) {
+        guard let parsedGain = Double(gainStr), parsedGain.isFinite else {
+          throw "Invalid filter gain '\(gainStr)'."
+        }
+        rawGain = parsedGain
+      } else {
+        rawGain = 0
+      }
+      let gain = min(max(rawGain, ParametricEqualizerBand.gainRange.lowerBound), ParametricEqualizerBand.gainRange.upperBound)
+
+      let rawQ: Double
+      if let qStr = group(match, 5) {
+        guard let parsedQ = Double(qStr), parsedQ.isFinite, parsedQ > 0 else {
+          throw "Invalid filter Q '\(qStr)'. Must be a positive number."
+        }
+        rawQ = parsedQ
+      } else {
+        rawQ = 0.707
+      }
+      let q = min(max(rawQ, ParametricEqualizerBand.qRange.lowerBound), ParametricEqualizerBand.qRange.upperBound)
+
       bands.append(ParametricEqualizerBand(
         type: type,
-        frequency: Double(group(match, 3)!) ?? 1_000,
-        gain: Double(group(match, 4) ?? "0") ?? 0,
-        q: Double(group(match, 5) ?? "") ?? 0.707,
-        enabled: group(match, 1)!.uppercased() == "ON"
+        frequency: frequency,
+        gain: gain,
+        q: q,
+        enabled: stateStr.uppercased() == "ON"
       ))
     }
 

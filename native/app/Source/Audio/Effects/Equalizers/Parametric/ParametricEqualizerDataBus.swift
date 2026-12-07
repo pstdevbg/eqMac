@@ -83,16 +83,21 @@ class ParametricEqualizerDataBus: DataBus {
         }
         if file.pathExtension.lowercased() == "json" {
           var imported = 0
+          var updatedManual = false
           for preset in JSON(parseJSON: text).arrayValue {
             guard let name = preset["name"].string,
                   let bands = try? self.getBands(preset.dictionaryObject),
                   let preamp = try? self.getPreamp(preset.dictionaryObject) else { continue }
             if preset["id"].string == "manual" {
               ParametricEqualizer.updatePreset(id: "manual", preamp: preamp, bands: bands)
+              updatedManual = true
             } else {
               _ = ParametricEqualizer.createPreset(name: name, preamp: preamp, bands: bands)
             }
             imported += 1
+          }
+          if updatedManual && self.state.selectedPresetId == "manual" {
+            Application.dispatchAction(ParametricEqualizerAction.selectPreset("manual"))
           }
           res.send(JSON("Imported \(imported) Presets"))
         } else {
