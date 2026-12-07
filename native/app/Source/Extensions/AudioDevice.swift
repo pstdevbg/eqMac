@@ -63,21 +63,24 @@ extension AudioDevice {
   var mute: Bool {
     get {
       if (self.canMuteVirtualMasterChannel(direction: .playback)) {
-        return self.isMuted(channel: 0, direction: .playback)!
-      } else {
-        return (1...self.channels(direction: .playback).intValue).allSatisfy { self.isMuted(channel: UInt32($0), direction: .playback) ?? false }
+        if let masterMuted = self.isMuted(channel: 0, direction: .playback) {
+          return masterMuted
+        }
       }
+      let channelCount = self.channels(direction: .playback).intValue
+      guard channelCount >= 1 else { return false }
+      return (1...channelCount).allSatisfy { self.isMuted(channel: UInt32($0), direction: .playback) ?? false }
     }
     set {
       if (self.canMuteVirtualMasterChannel(direction: .playback)) {
-        self.setMute(newValue, channel: 0, direction: .playback)
-      } else {
-        let channels = self.channels(direction: .playback).intValue
-        if channels >= 1 {
-          for channel in 1...self.channels(direction: .playback).intValue {
-            self.setMute(newValue, channel: UInt32(channel), direction: .playback)
-          }
+        if self.setMute(newValue, channel: 0, direction: .playback) {
+          return
         }
+      }
+      let channelCount = self.channels(direction: .playback).intValue
+      guard channelCount >= 1 else { return }
+      for channel in 1...channelCount {
+        self.setMute(newValue, channel: UInt32(channel), direction: .playback)
       }
     }
   }
@@ -110,14 +113,7 @@ extension AudioDevice {
       return nil
     }
     
-    var name: CFString = "" as CFString
-    
-    var translation = AudioValueTranslation(
-      mInputData: &sourceCode,
-      mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
-      mOutputData: &name,
-      mOutputDataSize: UInt32(MemoryLayout<CFString>.size)
-    )
+    var nameRef: Unmanaged<CFString>? = nil
     
     address = AudioObjectPropertyAddress(
       mSelector: kAudioDevicePropertyDataSourceNameForIDCFString,
@@ -125,11 +121,24 @@ extension AudioDevice {
       mElement: kAudioObjectPropertyElementMaster
     )
     
-    propSize = UInt32(MemoryLayout<AudioValueTranslation>.size)
+    let nameErr: OSStatus = withUnsafeMutablePointer(to: &sourceCode) { sourceCodePtr in
+      withUnsafeMutablePointer(to: &nameRef) { namePtr in
+        var translation = AudioValueTranslation(
+          mInputData: sourceCodePtr,
+          mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
+          mOutputData: namePtr,
+          mOutputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        )
+        var translationSize = UInt32(MemoryLayout<AudioValueTranslation>.size)
+        return AudioObjectGetPropertyData(id, &address, 0, nil, &translationSize, &translation)
+      }
+    }
     
-    AudioObjectGetPropertyData(id, &address, 0, nil, &propSize, &translation)
-    let stringName = name as String
-    return stringName == "" ? nil : stringName
+    guard nameErr == noErr, let cfName = nameRef?.takeRetainedValue() else {
+      return nil
+    }
+    let stringName = cfName as String
+    return stringName.isEmpty ? nil : stringName
   }
   
   public func bufferFrameSize(direction: Direction) -> UInt32 {
@@ -153,18 +162,21 @@ extension AudioDevice {
       mElement: kAudioObjectPropertyElementMaster
     )
     
-    var translation = AudioValueTranslation(
-      mInputData: &cfBundleId,
-      mInputDataSize: UInt32(MemoryLayout<CFString>.size),
-      mOutputData: &deviceId,
-      mOutputDataSize: UInt32(MemoryLayout<AudioObjectID>.size)
-    )
+    let err: OSStatus = withUnsafeMutablePointer(to: &cfBundleId) { cfBundleIdPtr in
+      withUnsafeMutablePointer(to: &deviceId) { deviceIdPtr in
+        var translation = AudioValueTranslation(
+          mInputData: cfBundleIdPtr,
+          mInputDataSize: UInt32(MemoryLayout<CFString>.size),
+          mOutputData: deviceIdPtr,
+          mOutputDataSize: UInt32(MemoryLayout<AudioObjectID>.size)
+        )
+        var size = UInt32(MemoryLayout<AudioValueTranslation>.size)
+        return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &translation)
+      }
+    }
     
-    var size: UInt32 = UInt32(MemoryLayout<AudioValueTranslation>.size)
-    var inSize = 0
-    checkErr(AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, &inSize, &size, &translation))
-    
-    return deviceId == kAudioObjectUnknown ? nil : deviceId
+    guard err == noErr, deviceId != kAudioObjectUnknown else { return nil }
+    return deviceId
   }
   
   static public func getOutputDeviceFromUID (UID: String) -> AudioDevice? {
@@ -183,42 +195,35 @@ extension AudioDevice {
     return device
   }
   
-  static public var currentOutputDevice: AudioDevice {
-    get { return AudioDevice.defaultOutputDevice()! }
+  static public var currentOutputDevice: AudioDevice? {
+    get { return AudioDevice.defaultOutputDevice() }
     set {
-      newValue.setAsDefaultOutputDevice()
+      newValue?.setAsDefaultOutputDevice()
     }
   }
 
-  static public var currentSystemDevice: AudioDevice {
-    get { return AudioDevice.defaultSystemOutputDevice()! }
-    set { newValue.setAsDefaultSystemDevice() }
+  static public var currentSystemDevice: AudioDevice? {
+    get { return AudioDevice.defaultSystemOutputDevice() }
+    set { newValue?.setAsDefaultSystemDevice() }
   }
   
-  static public var currentInputDevice: AudioDevice {
-    get { return AudioDevice.defaultInputDevice()! }
+  static public var currentInputDevice: AudioDevice? {
+    get { return AudioDevice.defaultInputDevice() }
     set {
-      newValue.setAsDefaultInputDevice()
+      newValue?.setAsDefaultInputDevice()
     }
   }
   
-  static public var builtInOutputDevice: AudioDevice {
+  static public var builtInOutputDevice: AudioDevice? {
     get {
       let outputDevices = AudioDevice.allOutputDevices()
-      Console.log(outputDevices)
-      let device: AudioDevice? = outputDevices.first( where: { (device) -> Bool in
-        device.transportType == TransportType.builtIn
-      })
-      return device!
+      return outputDevices.first(where: { $0.transportType == TransportType.builtIn })
     }
   }
   
-  static public var builtInInputDevice: AudioDevice {
+  static public var builtInInputDevice: AudioDevice? {
     get {
-      let device: AudioDevice? = AudioDevice.allInputDevices().first( where: { (device) -> Bool in
-        device.transportType == TransportType.builtIn
-      })
-      return device!
+      return AudioDevice.allInputDevices().first(where: { $0.transportType == TransportType.builtIn })
     }
   }
   

@@ -35,14 +35,9 @@ class EventInterceptor: NSApplication {
       }
     }
     if (event.type == .keyDown) {
-      switch (event.characters) {
-      case "w":
-        if (commandPressed(event: event)) {
-          UI.close()
-        }
-        break
-      default:
-        break
+      if (commandPressed(event: event) && event.charactersIgnoringModifiers?.lowercased() == "w") {
+        UI.close()
+        return
       }
     }
     super.sendEvent(event)

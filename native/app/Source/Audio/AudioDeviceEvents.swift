@@ -36,7 +36,8 @@ enum AudioDeviceEventType {
 
 class AudioDeviceEvents: EventSubscriber {
   static var events = AudioDeviceEvents()
-  static var listeners: [EmitterKit.EventListener<AudioDevice>] = [] as! [EmitterKit.EventListener<AudioDevice>]
+  static var listeners: [EmitterKit.EventListener<AudioDevice>] = []
+  static var persistentListeners: [EmitterKit.EventListener<AudioDevice>] = []
 
   var hashValue: Int = 1
   var subscribed = false
@@ -57,7 +58,8 @@ class AudioDeviceEvents: EventSubscriber {
   
   // Hardware Events
   let deviceListChangedEvent = EmitterKit.Event<ListChangedDevices>()
-  static var deviceListChangedListeners: [EmitterKit.EventListener<ListChangedDevices>] = [] as! [EmitterKit.EventListener<ListChangedDevices>]
+  static var deviceListChangedListeners: [EmitterKit.EventListener<ListChangedDevices>] = []
+  static var persistentDeviceListChangedListeners: [EmitterKit.EventListener<ListChangedDevices>] = []
   
   let outputChangedEvent = EmitterKit.Event<AudioDevice>()
   let inputChangedEvent = EmitterKit.Event<AudioDevice>()
@@ -201,19 +203,21 @@ class AudioDeviceEvents: EventSubscriber {
   }
   
   @discardableResult
-  static func on (_ event: AudioDeviceEventType, retain: Bool = true, _ handler: @escaping (AudioDevice) -> Void) -> EmitterKit.EventListener<AudioDevice> {
+  static func on (_ event: AudioDeviceEventType, retain: Bool = true, persistent: Bool = false, _ handler: @escaping (AudioDevice) -> Void) -> EmitterKit.EventListener<AudioDevice> {
     events.subscribe()
     let emitter = getEventEmitterFromEventType(event)
     let listener: EmitterKit.EventListener<AudioDevice> = emitter.on(handler)
-    if (retain) {
+    if (persistent) {
+      persistentListeners.append(listener)
+    } else if (retain) {
       listeners.append(listener)
     }
     return listener
   }
   
   @discardableResult
-  static func on (_ event: AudioDeviceEventType, onDevice device: AudioDevice, retain: Bool = true, _ handler: @escaping () -> Void) -> EmitterKit.EventListener<AudioDevice> {
-    return on(event, retain: retain) { if $0.id == device.id { handler() }}
+  static func on (_ event: AudioDeviceEventType, onDevice device: AudioDevice, retain: Bool = true, persistent: Bool = false, _ handler: @escaping () -> Void) -> EmitterKit.EventListener<AudioDevice> {
+    return on(event, retain: retain, persistent: persistent) { if $0.id == device.id { handler() }}
   }
   
   @discardableResult
@@ -225,6 +229,7 @@ class AudioDeviceEvents: EventSubscriber {
   }
   
   static func once (_ event: AudioDeviceEventType, onDevice device: AudioDevice, _ handler: @escaping () -> Void) {
+    events.subscribe()
     let emitter = getEventEmitterFromEventType(event)
     emitter.once { d in
       if (d.id == device.id) {
@@ -236,9 +241,14 @@ class AudioDeviceEvents: EventSubscriber {
   }
   
   @discardableResult
-  static func onDeviceListChanged (_ handler: @escaping (ListChangedDevices) -> Void) -> EmitterKit.EventListener<ListChangedDevices> {
+  static func onDeviceListChanged (persistent: Bool = false, _ handler: @escaping (ListChangedDevices) -> Void) -> EmitterKit.EventListener<ListChangedDevices> {
+    events.subscribe()
     let listener = events.deviceListChangedEvent.on(handler)
-    deviceListChangedListeners.append(listener)
+    if (persistent) {
+      persistentDeviceListChangedListeners.append(listener)
+    } else {
+      deviceListChangedListeners.append(listener)
+    }
     return listener
   }
   
@@ -247,10 +257,12 @@ class AudioDeviceEvents: EventSubscriber {
     for listener in listeners {
       listener.isListening = true
     }
+    for listener in persistentListeners {
+      listener.isListening = true
+    }
   }
   
-  static func stop () {
-    unsubscribe()
+  static func stopPipelineListeners () {
     for listener in listeners {
       listener.isListening = false
     }
@@ -260,6 +272,33 @@ class AudioDeviceEvents: EventSubscriber {
       listener.isListening = false
     }
     deviceListChangedListeners.removeAll()
+
+    if persistentListeners.isEmpty && persistentDeviceListChangedListeners.isEmpty {
+      unsubscribe()
+    }
+  }
+
+  static func stop () {
+    unsubscribe()
+    for listener in listeners {
+      listener.isListening = false
+    }
+    listeners.removeAll()
+
+    for listener in persistentListeners {
+      listener.isListening = false
+    }
+    persistentListeners.removeAll()
+    
+    for listener in deviceListChangedListeners {
+      listener.isListening = false
+    }
+    deviceListChangedListeners.removeAll()
+
+    for listener in persistentDeviceListChangedListeners {
+      listener.isListening = false
+    }
+    persistentDeviceListChangedListeners.removeAll()
   }
   
 }

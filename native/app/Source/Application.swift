@@ -36,13 +36,26 @@ class Application {
   static var selectedDeviceIsAliveListener: EventListener<AudioDevice>?
   static var selectedDeviceVolumeChangedListener: EventListener<AudioDevice>?
   static var selectedDeviceSampleRateChangedListener: EventListener<AudioDevice>?
+  static var driverVolumeChangedListener: EventListener<AudioDevice>?
+  static var driverMuteChangedListener: EventListener<AudioDevice>?
   static var justChangedSelectedDeviceVolume = false
   static var lastKnownDeviceStack: [AudioDevice] = []
+  private static let maxLastKnownDeviceStackSize = 20
+  private static var deviceBeforeSleep: AudioDevice?
+  private static var wakeUpGeneration: UInt64 = 0
+  private static var wakeUpWorkItem: DispatchWorkItem?
+  private static var pipelineGeneration: UInt64 = 0
+  private static var pendingPipelineWorkItems: [DispatchWorkItem] = []
+  private static var pendingStateSaveWorkItem: DispatchWorkItem?
 
   static let audioPipelineIsRunning = EmitterKit.Event<Void>()
   static var audioPipelineIsRunningListener: EmitterKit.EventListener<Void>?
   private static var ignoreEvents = false
   private static var ignoreVolumeEvents = false
+  private static var suppressDeviceVolumeEventsUntil: TimeInterval = 0
+  private static var suppressDriverVolumeEventsUntil: TimeInterval = 0
+  private static var suppressDriverMuteEventsUntil: TimeInterval = 0
+  private static var overrideDriverVolumeToMaxUntil: TimeInterval = 0
 
   static var settings: Settings!
     
@@ -102,9 +115,16 @@ class Application {
         setupAudio()
       } else {
         stopSave {
+          ignoreEvents = false
           // The volume control now drives the output device directly, so show its volume
           if let gain = Volume.bypassGain {
             Volume.gainChanged.emit(gain)
+          }
+          if let balance = Volume.bypassBalance {
+            Volume.balanceChanged.emit(balance)
+          }
+          if let muted = Volume.bypassMuted {
+            Volume.mutedChanged.emit(muted)
           }
         }
       }
@@ -113,37 +133,132 @@ class Application {
     equalizersTypeChangedListener = Equalizers.typeChanged.on { _ in
       if (enabled) {
         // The real device only plays for a moment while the pipeline is rebuilt, so don't lower its volume
-        stopSave(compensateGain: false) {}
-        Async.delay(100) {
-          setupAudio()
+        stopSave(compensateGain: false) {
+          let generation = pipelineGeneration
+          schedulePipelineWork(afterMilliseconds: 100, generation: generation) {
+            setupAudio()
+          }
         }
       }
-      
     }
+  }
+
+  private static func invalidatePendingPipelineWork () {
+    pipelineGeneration &+= 1
+    for item in pendingPipelineWorkItems {
+      item.cancel()
+    }
+    pendingPipelineWorkItems.removeAll()
+    settingUpAudio = false
+    startingPassthrough = false
+  }
+
+  private static func schedulePipelineWork (afterMilliseconds ms: Int, generation: UInt64, _ block: @escaping () -> Void) {
+    weak var weakWorkItem: DispatchWorkItem?
+    let workItem = DispatchWorkItem {
+      if let item = weakWorkItem {
+        pendingPipelineWorkItems.removeAll(where: { $0 === item })
+      }
+      guard generation == pipelineGeneration, enabled else { return }
+      block()
+    }
+    weakWorkItem = workItem
+    pendingPipelineWorkItems.append(workItem)
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: workItem)
   }
   
   private static var settingUpAudio = false
   private static func setupAudio () {
     if (settingUpAudio) { return }
     settingUpAudio = true
+    let generation = pipelineGeneration
     Console.log("Setting up Audio Engine")
-    Driver.show {
+    Driver.show({
+      guard generation == pipelineGeneration, enabled else {
+        if generation == pipelineGeneration {
+          settingUpAudio = false
+        }
+        return
+      }
       setupDeviceEvents()
       startPassthrough {
+        if generation == pipelineGeneration {
+          settingUpAudio = false
+        }
+      }
+    }, onFailure: {
+      if generation == pipelineGeneration {
         settingUpAudio = false
       }
-    }
+    })
   }
   
-  static var ignoreNextVolumeEvent = false
+  static func suppressDeviceVolumeEvents (duration: TimeInterval = 0.15) {
+    let deadline = ProcessInfo.processInfo.systemUptime + duration
+    if deadline > suppressDeviceVolumeEventsUntil {
+      suppressDeviceVolumeEventsUntil = deadline
+    }
+  }
+
+  static func suppressDriverVolumeEvents (duration: TimeInterval = 0.15) {
+    let deadline = ProcessInfo.processInfo.systemUptime + duration
+    if deadline > suppressDriverVolumeEventsUntil {
+      suppressDriverVolumeEventsUntil = deadline
+    }
+  }
+
+  static func suppressVolumeEvents (duration: TimeInterval = 0.15) {
+    suppressDeviceVolumeEvents(duration: duration)
+    suppressDriverVolumeEvents(duration: duration)
+  }
+
+  static func suppressDriverMuteEvents (duration: TimeInterval = 0.15) {
+    let deadline = ProcessInfo.processInfo.systemUptime + duration
+    if deadline > suppressDriverMuteEventsUntil {
+      suppressDriverMuteEventsUntil = deadline
+    }
+  }
+
+  static func clearDriverMuteSuppression () {
+    suppressDriverMuteEventsUntil = 0
+  }
+
+  static var shouldIgnoreDeviceVolumeEvents: Bool {
+    return ProcessInfo.processInfo.systemUptime < suppressDeviceVolumeEventsUntil
+  }
+
+  static var shouldIgnoreDriverVolumeEvents: Bool {
+    return ProcessInfo.processInfo.systemUptime < suppressDriverVolumeEventsUntil
+  }
+
+  static var shouldIgnoreDriverMuteEvents: Bool {
+    return ProcessInfo.processInfo.systemUptime < suppressDriverMuteEventsUntil
+  }
+
+  static func armDriverVolumeOverrideToMax (duration: TimeInterval = 0.15) {
+    let deadline = ProcessInfo.processInfo.systemUptime + duration
+    if deadline > overrideDriverVolumeToMaxUntil {
+      overrideDriverVolumeToMaxUntil = deadline
+    }
+  }
+
+  static func clearDriverVolumeOverrideToMax () {
+    overrideDriverVolumeToMaxUntil = 0
+  }
+
+  static var shouldOverrideDriverVolumeToMax: Bool {
+    return ProcessInfo.processInfo.systemUptime < overrideDriverVolumeToMaxUntil
+  }
   
   static func setupDeviceEvents () {
+    AudioDeviceEvents.stopPipelineListeners()
+
     AudioDeviceEvents.on(.outputChanged) { device in
-      if device.id == Driver.device!.id { return }
+      if let driverId = Driver.device?.id, device.id == driverId { return }
 
       if Outputs.isDeviceAllowed(device) {
         if ignoreEvents {
-          dataBus.send(to: "/outputs/selected", data: JSON([ "id": device.id ]))
+          dataBus?.send(to: "/outputs/selected", data: JSON([ "id": device.id ]))
           return
         }
         Console.log("outputChanged: ", device, " starting PlayThrough")
@@ -156,30 +271,40 @@ class Application {
     AudioDeviceEvents.onDeviceListChanged { list in
       if ignoreEvents { return }
       Console.log("listChanged", list)
-      
+
+      var didSelectNewOutput = false
+      let currentDeviceRemoved = list.removed.contains(where: { $0.id == selectedDevice?.id })
+      if currentDeviceRemoved {
+        selectedDevice = nil
+      }
+
       if list.added.count > 0 {
         for added in list.added {
           if Outputs.shouldAutoSelect(added) {
+            didSelectNewOutput = true
             selectOutput(device: added)
             break
           }
         }
-      } else if (list.removed.count > 0) {
-        
-        let currentDeviceRemoved = list.removed.contains(where: { $0.id == selectedDevice?.id })
-        
-        if (currentDeviceRemoved) {
-          ignoreEvents = true
-          removeEngines()
-          try! AudioDeviceEvents.recreateEventEmitters([.isAliveChanged, .volumeChanged, .nominalSampleRateChanged])
-          self.setupDriverDeviceEvents()
-          Async.delay(500) {
-            selectOutput(device: getLastKnowDeviceFromStack())
+      }
+
+      if (currentDeviceRemoved && !didSelectNewOutput) {
+        let generation = pipelineGeneration
+        ignoreEvents = true
+        clearSelectedDeviceListeners()
+        stopRemoveEngines {
+          guard generation == pipelineGeneration, enabled else { return }
+          schedulePipelineWork(afterMilliseconds: 500, generation: generation) {
+            if let fallback = getLastKnownDeviceFromStack() {
+              selectOutput(device: fallback)
+            } else {
+              ignoreEvents = false
+            }
           }
         }
       }
-      
     }
+
     AudioDeviceEvents.on(.isJackConnectedChanged) { device in
       if ignoreEvents { return }
       let connected = device.isJackConnected(direction: .playback)
@@ -189,13 +314,18 @@ class Application {
           selectOutput(device: device)
         }
       } else {
+        let generation = pipelineGeneration
+        ignoreEvents = true
+        clearSelectedDeviceListeners()
         stopRemoveEngines {
-          Async.delay(1000) {
-            // need a delay, because emitter should finish its work at first
-            try! AudioDeviceEvents.recreateEventEmitters([.isAliveChanged, .volumeChanged, .nominalSampleRateChanged])
-            setupDriverDeviceEvents()
+          guard generation == pipelineGeneration, enabled else { return }
+          schedulePipelineWork(afterMilliseconds: 1000, generation: generation) {
+            if let current = selectedDevice {
+              Driver.name = "\(current.sourceName ?? current.name) (eqMac)"
+            }
             matchDriverSampleRateToOutput()
             createAudioPipeline()
+            ignoreEvents = false
           }
         }
       }
@@ -204,47 +334,63 @@ class Application {
     setupDriverDeviceEvents()
   }
   
-  static var ignoreNextDriverMuteEvent = false
   static func setupDriverDeviceEvents () {
-    AudioDeviceEvents.on(.volumeChanged, onDevice: Driver.device!) {
+    driverVolumeChangedListener?.isListening = false
+    driverVolumeChangedListener = nil
+    driverMuteChangedListener?.isListening = false
+    driverMuteChangedListener = nil
+
+    guard let driverDevice = Driver.device else { return }
+
+    driverVolumeChangedListener = AudioDeviceEvents.on(.volumeChanged, onDevice: driverDevice, retain: false) {
       if ignoreEvents || ignoreVolumeEvents {
         return
       }
       
-      if ignoreNextVolumeEvent {
-        ignoreNextVolumeEvent = false
+      if shouldIgnoreDriverVolumeEvents {
         return
       }
-      if (overrideNextVolumeEvent) {
-        overrideNextVolumeEvent = false
-        ignoreNextVolumeEvent = true
-        Driver.device!.setVirtualMasterVolume(1, direction: .playback)
+      if shouldOverrideDriverVolumeToMax {
+        clearDriverVolumeOverrideToMax()
+        suppressDriverVolumeEvents()
+        Driver.device?.setVirtualMasterVolume(1, direction: .playback)
         return
       }
-      let gain = Double(Driver.device!.virtualMasterVolume(direction: .playback)!)
+      guard let rawGain = Driver.device?.virtualMasterVolume(direction: .playback) else { return }
+      let gain = Double(rawGain)
       if (gain <= 1 && gain != Application.store.state.volume.gain) {
         Application.dispatchAction(VolumeAction.setGain(gain, false))
       }
-
     }
     
-    AudioDeviceEvents.on(.muteChanged, onDevice: Driver.device!) {
+    driverMuteChangedListener = AudioDeviceEvents.on(.muteChanged, onDevice: driverDevice, retain: false) {
       if ignoreEvents { return }
-      if (ignoreNextDriverMuteEvent) {
-        ignoreNextDriverMuteEvent = false
+      if shouldIgnoreDriverMuteEvents {
         return
       }
-      Application.dispatchAction(VolumeAction.setMuted(Driver.device!.mute))
+      guard let driver = Driver.device else { return }
+      Application.dispatchAction(VolumeAction.setMuted(driver.mute))
     }
   }
   
   static func selectOutput (device: AudioDevice) {
+    let generation = pipelineGeneration
     ignoreEvents = true
     stopRemoveEngines {
-      Async.delay(500) {
+      guard generation == pipelineGeneration, enabled else { return }
+      schedulePipelineWork(afterMilliseconds: 500, generation: generation) {
         ignoreEvents = false
         AudioDevice.currentOutputDevice = device
       }
+    }
+  }
+
+  private static func pushLastKnownDevice (_ device: AudioDevice) {
+    if let driverId = Driver.device?.id, device.id == driverId { return }
+    lastKnownDeviceStack.removeAll(where: { $0.id == device.id })
+    lastKnownDeviceStack.append(device)
+    if lastKnownDeviceStack.count > maxLastKnownDeviceStackSize {
+      lastKnownDeviceStack.removeFirst(lastKnownDeviceStack.count - maxLastKnownDeviceStackSize)
     }
   }
 
@@ -255,28 +401,44 @@ class Application {
       return
     }
 
-    startingPassthrough = true
-    selectedDevice = AudioDevice.currentOutputDevice
-
-    if (selectedDevice!.id == Driver.device!.id) {
-      selectedDevice = getLastKnowDeviceFromStack()
+    guard let driverDevice = Driver.device else {
+      Console.log("Driver device unavailable, cannot start passthrough")
+      completion?()
+      return
     }
 
-    lastKnownDeviceStack.append(selectedDevice!)
+    startingPassthrough = true
+    let generation = pipelineGeneration
+    var targetDevice = AudioDevice.currentOutputDevice
+
+    if targetDevice == nil || targetDevice?.id == driverDevice.id || (targetDevice != nil && !Outputs.isDeviceAllowed(targetDevice!)) {
+      targetDevice = getLastKnownDeviceFromStack()
+    }
+
+    guard let device = targetDevice else {
+      Console.log("No available output device for passthrough")
+      selectedDevice = nil
+      startingPassthrough = false
+      completion?()
+      return
+    }
+
+    selectedDevice = device
+    pushLastKnownDevice(device)
 
     ignoreEvents = true
-    restoreVolumeLoweredForPreamp(on: selectedDevice!)
+    restoreVolumeLoweredForPreamp(on: device)
     var volume: Double = Application.store.state.volume.gain
     var muted = store.state.volume.muted
     var balance = store.state.volume.balance
 
-    if (selectedDevice!.outputVolumeSupported) {
-      volume = Double(selectedDevice!.virtualMasterVolume(direction: .playback)!)
-      muted = selectedDevice!.mute
+    if device.outputVolumeSupported, let deviceVol = device.virtualMasterVolume(direction: .playback) {
+      volume = Double(deviceVol)
+      muted = device.mute
     }
 
-    if (selectedDevice!.outputBalanceSupported) {
-      balance = Double(selectedDevice!.virtualMasterBalance(direction: .playback)!).remap(
+    if device.outputBalanceSupported, let deviceBalance = device.virtualMasterBalance(direction: .playback) {
+      balance = Double(deviceBalance).remap(
         inMin: 0,
         inMax: 1,
         outMin: -1,
@@ -288,20 +450,21 @@ class Application {
     Application.dispatchAction(VolumeAction.setGain(volume, false))
     Application.dispatchAction(VolumeAction.setMuted(muted))
     
-    Driver.device!.setVirtualMasterVolume(volume > 1 ? 1 : Float32(volume), direction: .playback)
-    Driver.latency = selectedDevice!.latency(direction: .playback) ?? 0 // Set driver latency to mimic device
-    Driver.name = "\(selectedDevice!.sourceName ?? selectedDevice!.name) (eqMac)"
+    suppressDriverVolumeEvents()
+    driverDevice.setVirtualMasterVolume(volume > 1 ? 1 : Float32(volume), direction: .playback)
+    Driver.latency = device.latency(direction: .playback) ?? 0 // Set driver latency to mimic device
+    Driver.name = "\(device.sourceName ?? device.name) (eqMac)"
     self.matchDriverSampleRateToOutput()
     
     Console.log("Driver new Latency: \(Driver.latency)")
-    Console.log("Driver new Sample Rate: \(Driver.device!.actualSampleRate())")
+    Console.log("Driver new Sample Rate: \(String(describing: driverDevice.actualSampleRate()))")
     Console.log("Driver new name: \(Driver.name)")
 
-    AudioDevice.currentOutputDevice = Driver.device!
-    AudioDevice.currentSystemDevice = Driver.device!
+    AudioDevice.currentOutputDevice = driverDevice
+    AudioDevice.currentSystemDevice = driverDevice
 
     // TODO: Figure out a better way
-    Async.delay(1000) {
+    schedulePipelineWork(afterMilliseconds: 1000, generation: generation) {
       ignoreEvents = false
       createAudioPipeline()
       startingPassthrough = false
@@ -309,53 +472,87 @@ class Application {
     }
   }
 
-  private static func getLastKnowDeviceFromStack () -> AudioDevice {
-    var device: AudioDevice?
-    if (lastKnownDeviceStack.count > 0) {
-      device = lastKnownDeviceStack.removeLast()
-    } else {
-      device = selectedDevice ?? AudioDevice.builtInOutputDevice
-    }
-    guard device != nil, device!.id != Driver.device!.id else {
-      selectedDevice = nil
-      return getLastKnowDeviceFromStack()
-    }
+  private static func getLastKnownDeviceFromStack () -> AudioDevice? {
+    let allowed = Outputs.allowedDevices
+    let driverId = Driver.device?.id
 
-    Console.log("Last known device: \(device!.id) - \(device!.name)")
-    guard let newDevice = Outputs.allowedDevices.first(where: { $0.id == device!.id || $0.name == device!.name }) else {
+    while !lastKnownDeviceStack.isEmpty {
+      let candidate = lastKnownDeviceStack.removeLast()
+      if let driverId = driverId, candidate.id == driverId {
+        continue
+      }
+      Console.log("Last known device: \(candidate.id) - \(candidate.name)")
+      if let match = allowed.first(where: { $0.id == candidate.id || $0.name == candidate.name }) {
+        return match
+      }
       Console.log("Last known device is not currently available, trying next")
-      return getLastKnowDeviceFromStack()
     }
 
-    return newDevice
+    if let current = selectedDevice, current.id != driverId {
+      if let match = allowed.first(where: { $0.id == current.id || $0.name == current.name }) {
+        return match
+      }
+      selectedDevice = nil
+    }
+
+    if let builtIn = AudioDevice.builtInOutputDevice,
+       builtIn.id != driverId,
+       let match = allowed.first(where: { $0.id == builtIn.id }) {
+      return match
+    }
+
+    return allowed.first
   }
 
   private static func matchDriverSampleRateToOutput () {
-    let outputSampleRate = selectedDevice!.actualSampleRate()!
-    let closestSampleRate = kEQMDeviceSupportedSampleRates.min( by: { abs($0 - outputSampleRate) < abs($1 - outputSampleRate) } )!
-    Driver.device!.setNominalSampleRate(closestSampleRate)
+    guard let selected = selectedDevice,
+          let driverDevice = Driver.device,
+          let outputSampleRate = selected.actualSampleRate() ?? selected.nominalSampleRate(),
+          let closestSampleRate = kEQMDeviceSupportedSampleRates.min(by: { abs($0 - outputSampleRate) < abs($1 - outputSampleRate) }) else {
+      return
+    }
+    driverDevice.setNominalSampleRate(closestSampleRate)
+  }
+
+  private static func clearSelectedDeviceListeners () {
+    selectedDeviceIsAliveListener?.isListening = false
+    selectedDeviceIsAliveListener = nil
+
+    selectedDeviceVolumeChangedListener?.isListening = false
+    selectedDeviceVolumeChangedListener = nil
+
+    selectedDeviceSampleRateChangedListener?.isListening = false
+    selectedDeviceSampleRateChangedListener = nil
   }
   
   private static func createAudioPipeline () {
+    guard let device = selectedDevice else {
+      Console.log("Cannot create audio pipeline: no selected output device")
+      return
+    }
+
+    clearSelectedDeviceListeners()
+    output?.stop()
+    engine?.stop()
     engine = nil
     engine = Engine()
     engineCreated.emit()
     output = nil
-    output = Output(device: selectedDevice!)
+    output = Output(device: device)
     outputCreated.emit()
 
     selectedDeviceSampleRateChangedListener = AudioDeviceEvents.on(
       .nominalSampleRateChanged,
-      onDevice: selectedDevice!,
+      onDevice: device,
       retain: false
     ) {
       if ignoreEvents { return }
+      let generation = pipelineGeneration
       ignoreEvents = true
+      clearSelectedDeviceListeners()
       stopRemoveEngines {
-        Async.delay(1000) {
-          // need a delay, because emitter should finish its work at first
-          try! AudioDeviceEvents.recreateEventEmitters([.isAliveChanged, .volumeChanged, .nominalSampleRateChanged])
-          setupDriverDeviceEvents()
+        guard generation == pipelineGeneration, enabled else { return }
+        schedulePipelineWork(afterMilliseconds: 1000, generation: generation) {
           matchDriverSampleRateToOutput()
           createAudioPipeline()
           ignoreEvents = false
@@ -365,21 +562,25 @@ class Application {
 
     selectedDeviceVolumeChangedListener = AudioDeviceEvents.on(
       .volumeChanged,
-      onDevice: selectedDevice!,
+      onDevice: device,
       retain: false
     ) {
       if ignoreEvents || ignoreVolumeEvents {
         return
       }
-      if ignoreNextVolumeEvent {
-        ignoreNextVolumeEvent = false
+      if shouldIgnoreDeviceVolumeEvents {
         return
       }
-      let deviceVolume = selectedDevice!.virtualMasterVolume(direction: .playback)!
-      let driverVolume = Driver.device!.virtualMasterVolume(direction: .playback)!
-      if (deviceVolume != driverVolume) {
+      guard let selected = selectedDevice,
+            let driver = Driver.device,
+            let deviceVolume = selected.virtualMasterVolume(direction: .playback),
+            let driverVolume = driver.virtualMasterVolume(direction: .playback) else {
+        return
+      }
+      if (abs(deviceVolume - driverVolume) > 0.0001) {
         ignoreVolumeEvents = true
-        Driver.device!.setVirtualMasterVolume(deviceVolume, direction: .playback)
+        suppressDriverVolumeEvents()
+        driver.setVirtualMasterVolume(deviceVolume, direction: .playback)
         Volume.gainChanged.emit(Double(deviceVolume))
         Async.delay (50) {
           ignoreVolumeEvents = false
@@ -402,31 +603,24 @@ class Application {
     dataBus = ApplicationDataBus(bridge: UI.bridge)
   }
   
-  static var overrideNextVolumeEvent = false
   static func volumeChangeButtonPressed (direction: VolumeChangeDirection, quarterStep: Bool = false) {
     if ignoreEvents || engine == nil || output == nil {
       return
     }
     if direction == .UP {
-      ignoreNextDriverMuteEvent = true
-      Async.delay(100) {
-        ignoreNextDriverMuteEvent = false
-      }
+      suppressDriverMuteEvents(duration: 0.1)
     }
-    let gain = output!.volume.gain
+    guard let currentOutput = output else { return }
+    let gain = currentOutput.volume.gain
     if (gain >= 1) {
-      if direction == .DOWN {
-        overrideNextVolumeEvent = true
-      }
-      
       let steps = quarterStep ? Constants.QUARTER_VOLUME_STEPS : Constants.FULL_VOLUME_STEPS
       
       var stepIndex: Int
       
       if direction == .UP {
-        stepIndex = steps.index(where: { $0 > gain }) ?? steps.count - 1
+        stepIndex = steps.firstIndex(where: { $0 > gain }) ?? steps.count - 1
       } else {
-        stepIndex = steps.index(where: { $0 >= gain }) ?? 0
+        stepIndex = steps.firstIndex(where: { $0 >= gain }) ?? 0
         stepIndex -= 1
         if (stepIndex < 0) {
           stepIndex = 0
@@ -434,27 +628,34 @@ class Application {
       }
       
       var newGain = steps[stepIndex]
+      if (newGain > 1 && !Application.store.state.volume.boostEnabled) {
+        newGain = 1
+      }
       
       if (newGain <= 1) {
-        Async.delay(100) {
-          Driver.device!.setVirtualMasterVolume(Float(newGain), direction: .playback)
+        clearDriverVolumeOverrideToMax()
+        let generation = pipelineGeneration
+        schedulePipelineWork(afterMilliseconds: 100, generation: generation) {
+          suppressDriverVolumeEvents()
+          Driver.device?.setVirtualMasterVolume(Float(newGain), direction: .playback)
         }
-      } else {
-        if (!Application.store.state.volume.boostEnabled) {
-          newGain = 1
-        }
+      } else if direction == .DOWN {
+        armDriverVolumeOverrideToMax()
       }
       Application.dispatchAction(VolumeAction.setGain(newGain, false))
     }
   }
   
   static func muteButtonPressed () {
-    ignoreNextDriverMuteEvent = false
+    clearDriverMuteSuppression()
   }
   
   private static func switchBackToLastKnownDevice (compensateGain: Bool) {
-    // If the active equalizer global gain hass been lowered we need to equalize the volume to avoid blowing people ears out
-    let device = getLastKnowDeviceFromStack()
+    // If the active equalizer global gain has been lowered we need to equalize the volume to avoid blowing people ears out
+    guard let device = getLastKnownDeviceFromStack() else {
+      Driver.name = ""
+      return
+    }
 
     let globalGain = ({ () -> Double in
       let equalizersState = store.state.effects.equalizers
@@ -467,7 +668,7 @@ class Application {
         if let preset = BasicEqualizer.getPreset(id: equalizersState.basic.selectedPresetId) {
           if preset.peakLimiter {
             let gains = preset.gains
-            let maxGain = [ gains.bass, gains.mid, gains.treble ].max()!
+            let maxGain = [ gains.bass, gains.mid, gains.treble ].max() ?? 0
             return -maxGain
           }
         }
@@ -499,14 +700,18 @@ class Application {
         device.setVirtualMasterVolume(newVolume, direction: .playback)
         rememberVolumeLoweredForPreamp(on: device, channels: [], originalVolumes: originalVolumes)
       } else if (device.canSetVolume(channel: 1, direction: .playback)) {
-        let channels = Array(1...device.channels(direction: .playback))
-        let originalVolumes = readVolumes(of: device, channels: channels)
-        var decibels = device.volumeInDecibels(channel: 1, direction: .playback)!
-        decibels = decibels + Float(globalGain)
-        for channel in channels {
-          device.setVolume(device.decibelsToScalar(volume: decibels, channel: channel, direction: .playback)!, channel: channel, direction: .playback)
+        let channelCount = device.channels(direction: .playback)
+        if channelCount >= 1, var decibels = device.volumeInDecibels(channel: 1, direction: .playback) {
+          let channels = Array(1...channelCount)
+          let originalVolumes = readVolumes(of: device, channels: channels)
+          decibels = decibels + Float(globalGain)
+          for channel in channels {
+            if let scalar = device.decibelsToScalar(volume: decibels, channel: channel, direction: .playback) {
+              device.setVolume(scalar, channel: channel, direction: .playback)
+            }
+          }
+          rememberVolumeLoweredForPreamp(on: device, channels: channels, originalVolumes: originalVolumes)
         }
-        rememberVolumeLoweredForPreamp(on: device, channels: channels, originalVolumes: originalVolumes)
       }
     }
 
@@ -568,17 +773,21 @@ class Application {
   }
 
   static func stopEngines (_ completion: @escaping () -> Void) {
-    DispatchQueue.main.async {
-      var returned = false
-      Async.delay(2000) {
-        if (!returned) {
-          completion()
-        }
+    let work = {
+      var completed = false
+      let finish = {
+        guard !completed else { return }
+        completed = true
+        completion()
       }
       output?.stop()
       engine?.stop()
-      returned = true
-      completion()
+      finish()
+    }
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
     }
   }
 
@@ -588,58 +797,95 @@ class Application {
   }
 
   static func stopRemoveEngines (_ completion: @escaping () -> Void) {
-//    stopEngines {
+    stopEngines {
       removeEngines()
       completion()
-//    }
+    }
   }
 
   static func stopSave (compensateGain: Bool = true, _ completion: @escaping () -> Void) {
+    invalidatePendingPipelineWork()
     stopListeners()
     stopRemoveEngines {
       if Driver.device != nil {
         switchBackToLastKnownDevice(compensateGain: compensateGain)
       }
-      Storage.synchronize()
+      flushStateSave()
       completion()
     }
   }
 
   static func handleSleep () {
+    wakeUpGeneration &+= 1
+    wakeUpWorkItem?.cancel()
+    wakeUpWorkItem = nil
+    invalidatePendingPipelineWork()
     ignoreEvents = true
     if enabled {
+      deviceBeforeSleep = selectedDevice ?? lastKnownDeviceStack.last
       stopSave {}
+    } else {
+      deviceBeforeSleep = nil
     }
   }
 
   static func handleWakeUp () {
+    wakeUpGeneration &+= 1
+    wakeUpWorkItem?.cancel()
+    wakeUpWorkItem = nil
+    let generation = wakeUpGeneration
+
     // Wait for devices to initialize, not sure what delay is appropriate
-    Async.delay(1000) {
-      if !enabled { return }
-      if lastKnownDeviceStack.count == 0 { return setupAudio() }
-      let lastDevice = lastKnownDeviceStack.last
+    let initialWork = DispatchWorkItem {
+      guard generation == wakeUpGeneration else { return }
+      if !enabled {
+        ignoreEvents = false
+        deviceBeforeSleep = nil
+        return
+      }
+      guard let lastDevice = deviceBeforeSleep ?? lastKnownDeviceStack.last else {
+        deviceBeforeSleep = nil
+        ignoreEvents = false
+        setupAudio()
+        return
+      }
       var tries = 0
       let maxTries = 5
 
       func checkLastKnownDeviceActive () {
+        guard generation == wakeUpGeneration else { return }
+        if !enabled {
+          ignoreEvents = false
+          deviceBeforeSleep = nil
+          return
+        }
         tries += 1
         if tries <= maxTries {
-          let newDevice = Outputs.allowedDevices.first(where: { $0.id == lastDevice!.id || $0.name == lastDevice!.name })
-          if newDevice != nil && newDevice!.isAlive() && newDevice!.nominalSampleRate() != nil {
+          let newDevice = Outputs.allowedDevices.first(where: { $0.id == lastDevice.id || $0.name == lastDevice.name })
+          if let newDevice = newDevice, newDevice.isAlive(), newDevice.nominalSampleRate() != nil {
+            pushLastKnownDevice(newDevice)
+            deviceBeforeSleep = nil
+            ignoreEvents = false
             setupAudio()
           } else {
-            Async.delay(1000) {
+            let retryWork = DispatchWorkItem {
               checkLastKnownDeviceActive()
             }
+            wakeUpWorkItem = retryWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1000), execute: retryWork)
           }
         } else {
           // Tried as much as we could, continue with something else
+          deviceBeforeSleep = nil
+          ignoreEvents = false
           setupAudio()
         }
       }
 
       checkLastKnownDeviceActive()
     }
+    wakeUpWorkItem = initialWork
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1000), execute: initialWork)
   }
   
   static func quit () {
@@ -656,12 +902,15 @@ class Application {
   }
   
   static func restart () {
-    let url = URL(fileURLWithPath: Bundle.main.resourcePath!)
-    let path = url.deletingLastPathComponent().deletingLastPathComponent().absoluteString
+    let appPath = Bundle.main.bundleURL.path
     let task = Process()
     task.launchPath = "/usr/bin/open"
-    task.arguments = [path]
-    task.launch()
+    task.arguments = ["-n", appPath]
+    do {
+      try task.run()
+    } catch {
+      Console.log("Failed to relaunch eqMac: \(error)")
+    }
     quit()
   }
   
@@ -675,28 +924,44 @@ class Application {
   }
   
   static func stopListeners () {
-    AudioDeviceEvents.stop()
-    selectedDeviceIsAliveListener?.isListening = false
-    selectedDeviceIsAliveListener = nil
+    AudioDeviceEvents.stopPipelineListeners()
+    clearSelectedDeviceListeners()
+
+    driverVolumeChangedListener?.isListening = false
+    driverVolumeChangedListener = nil
+
+    driverMuteChangedListener?.isListening = false
+    driverMuteChangedListener = nil
     
     audioPipelineIsRunningListener?.isListening = false
     audioPipelineIsRunningListener = nil
-    
-    selectedDeviceVolumeChangedListener?.isListening = false
-    selectedDeviceVolumeChangedListener = nil
-    
-    selectedDeviceSampleRateChangedListener?.isListening = false
-    selectedDeviceSampleRateChangedListener = nil
   }
   
   static var version: String {
-    return Bundle.main.infoDictionary!["CFBundleVersion"] as! String
+    return Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0.0.0"
   }
   
   static func newState (_ state: ApplicationState) {
     if state.enabled != enabled {
       enabled = state.enabled
     }
+  }
+
+  static func scheduleStateSave (_ state: ApplicationState) {
+    pendingStateSaveWorkItem?.cancel()
+    let workItem = DispatchWorkItem {
+      Storage[.state] = state
+      pendingStateSaveWorkItem = nil
+    }
+    pendingStateSaveWorkItem = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: workItem)
+  }
+
+  static func flushStateSave () {
+    pendingStateSaveWorkItem?.cancel()
+    pendingStateSaveWorkItem = nil
+    Storage[.state] = store.state
+    Storage.synchronize()
   }
   
   static var supportPath: URL {
@@ -713,17 +978,11 @@ class Application {
     return appDirectory
   }
   
-  static private let dispatchActionQueue = DispatchQueue(label: "dispatchActionQueue", qos: .userInitiated)
-  // Custom dispatch function. Need to execute some dispatches on the main thread
-  static func dispatchAction(_ action: Action, onMainThread: Bool = true) {
-    if (onMainThread) {
-      DispatchQueue.main.async {
-        store.dispatch(action)
-      }
-    } else {
-      dispatchActionQueue.async {
-        store.dispatch(action)
-      }
+  // Custom dispatch function. Always dispatches asynchronously on the main queue
+  // because ReSwift Store is not thread-safe and rejects re-entrant dispatches.
+  static func dispatchAction (_ action: Action, onMainThread: Bool = true) {
+    DispatchQueue.main.async {
+      store.dispatch(action)
     }
   }
 }

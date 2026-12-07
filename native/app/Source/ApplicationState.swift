@@ -61,8 +61,13 @@ func ApplicationStateReducer(action: Action, state: ApplicationState?) -> Applic
     break
   }
 
-  Application.newState(state) // Notify
-  Storage[.state] = state // Store
-  
+  let updatedState = state
+  if !(action is ReSwiftInit) {
+    DispatchQueue.main.async {
+      Application.newState(updatedState)
+    }
+    Application.scheduleStateSave(updatedState)
+  }
+
   return state
 }

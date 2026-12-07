@@ -15,11 +15,11 @@ export class BalanceService extends VolumeService {
   }
 
   onBalanceChanged (callback: BalanceChangedEventCallback) {
-    this.on(callback)
+    this.on('/balance', callback)
   }
 
   offBalanceChanged (callback: BalanceChangedEventCallback) {
-    this.off(callback)
+    this.off('/balance', callback)
   }
 }
 

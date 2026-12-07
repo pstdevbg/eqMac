@@ -28,71 +28,13 @@ class Volume: StoreSubscriber {
   // MARK: - Properties
   var gain: Double = 1 {
     didSet {
-      let device: AudioDevice! = Application.selectedDevice
-      let volumeSupported = device.outputVolumeSupported
-      let balanceSupported = device.outputBalanceSupported
-      var virtualVolume: Double = 1
-      if (gain <= 1) {
-        if (volumeSupported) {
-          Application.ignoreNextVolumeEvent = true
-          device.setVirtualMasterVolume(Float32(gain), direction: .playback)
-        } else {
-          virtualVolume = gain
-        }
-
-        if (balanceSupported) {
-          device.setVirtualMasterBalance(Float32(balance.remap(inMin: -1, inMax: 1, outMin: 0, outMax: 1)), direction: .playback)
-          mixer.pan = 0
-        } else {
-          mixer.pan = Float(balance)
-        }
-
-        Driver.device!.setVirtualMasterVolume(Float32(gain), direction: .playback)
-      } else { // gain > 1
-        if (!boostEnabled) {
-          Application.dispatchAction(VolumeAction.setGain(1, false))
-          return
-        }
-        if (volumeSupported) {
-          Application.ignoreNextVolumeEvent = true
-          device.setVirtualMasterVolume(1.0, direction: .playback)
-        }
-        virtualVolume = gain.remap(inMin: 1, inMax: 2, outMin: 1, outMax: 6)
-
-        if (balanceSupported) {
-          device.setVirtualMasterBalance(Float32(balance.remap(inMin: -1, inMax: 1, outMin: 0, outMax: 1)), direction: .playback)
-          mixer.pan = 0
-        } else {
-          mixer.pan = Float(balance)
-        }
-
-        Application.ignoreNextVolumeEvent = true
-        Driver.device!.setVirtualMasterVolume(1, direction: .playback)
-      }
-
-      mixer.outputVolume = Float(virtualVolume)
-      Volume.gainChanged.emit(gain)
-      Application.ignoreNextVolumeEvent = false
-      
-      if (gain == 0) {
-        Application.dispatchAction(VolumeAction.setMuted(true))
-      } else if (muted) {
-        Application.dispatchAction(VolumeAction.setMuted(false))
-      }
+      applyGain(syncMuteState: true)
     }
   }
   
   var muted: Bool = false {
     didSet {
-      Driver.device!.mute = muted
-      Application.selectedDevice!.mute = muted
-      if (muted) {
-        mixer.outputVolume = 0
-      } else {
-        (gain = gain)
-      }
-      Application.ignoreNextDriverMuteEvent = false
-      Volume.mutedChanged.emit(muted)
+      applyMuted()
     }
   }
   
@@ -106,8 +48,7 @@ class Volume: StoreSubscriber {
         balance = -1
         return
       }
-      (gain = gain)
-      Volume.balanceChanged.emit(balance)
+      applyBalance()
     }
   }
 
@@ -115,70 +56,136 @@ class Volume: StoreSubscriber {
     didSet {
       if (boostEnabled != oldValue) {
         Volume.boostEnabledChanged.emit(boostEnabled)
-        (gain = gain)
+        applyGain(syncMuteState: false)
       }
     }
+  }
+
+  private func computeVirtualVolume (for gain: Double, volumeSupported: Bool) -> Double {
+    if (gain <= 1) {
+      return volumeSupported ? 1 : gain
+    }
+    return gain.remap(inMin: 1, inMax: 2, outMin: 1, outMax: 6)
+  }
+
+  private func applyGain (syncMuteState: Bool) {
+    guard let device = Application.selectedDevice, let driverDevice = Driver.device else { return }
+    let clampedGain = min(max(gain.isFinite ? gain : 1, 0), 2)
+    if (clampedGain > 1 && !boostEnabled) {
+      Application.dispatchAction(VolumeAction.setGain(1, false))
+      return
+    }
+
+    let volumeSupported = device.outputVolumeSupported
+    let targetHardwareVolume = Float32(min(clampedGain, 1.0))
+
+    if (volumeSupported) {
+      let currentDeviceVol = device.virtualMasterVolume(direction: .playback)
+      if currentDeviceVol == nil || abs(currentDeviceVol! - targetHardwareVolume) > 0.0001 {
+        Application.suppressDeviceVolumeEvents()
+        device.setVirtualMasterVolume(targetHardwareVolume, direction: .playback)
+      }
+    }
+
+    let currentDriverVol = driverDevice.virtualMasterVolume(direction: .playback)
+    if currentDriverVol == nil || abs(currentDriverVol! - targetHardwareVolume) > 0.0001 {
+      Application.clearDriverVolumeOverrideToMax()
+      Application.suppressDriverVolumeEvents()
+      driverDevice.setVirtualMasterVolume(targetHardwareVolume, direction: .playback)
+    } else if clampedGain <= 1 {
+      Application.clearDriverVolumeOverrideToMax()
+    }
+
+    let virtualVolume = computeVirtualVolume(for: clampedGain, volumeSupported: volumeSupported)
+    mixer.outputVolume = muted ? 0 : Float(virtualVolume)
+    Volume.gainChanged.emit(clampedGain)
+
+    if syncMuteState {
+      if (clampedGain == 0 && !muted) {
+        Application.dispatchAction(VolumeAction.setMuted(true))
+      } else if (clampedGain > 0 && muted) {
+        Application.dispatchAction(VolumeAction.setMuted(false))
+      }
+    }
+  }
+
+  private func applyBalance () {
+    guard let device = Application.selectedDevice else { return }
+    let clampedBalance = min(max(balance.isFinite ? balance : 0, -1), 1)
+    if (device.outputBalanceSupported) {
+      device.setVirtualMasterBalance(Float32(clampedBalance.remap(inMin: -1, inMax: 1, outMin: 0, outMax: 1)), direction: .playback)
+      mixer.pan = 0
+    } else {
+      mixer.pan = Float(clampedBalance)
+    }
+    Volume.balanceChanged.emit(clampedBalance)
+  }
+
+  private func applyMuted () {
+    guard let device = Application.selectedDevice, let driverDevice = Driver.device else { return }
+    Application.suppressDriverMuteEvents()
+    driverDevice.mute = muted
+    device.mute = muted
+    if (muted) {
+      mixer.outputVolume = 0
+    } else {
+      let clampedGain = min(max(gain.isFinite ? gain : 1, 0), boostEnabled ? 2 : 1)
+      let virtualVolume = computeVirtualVolume(for: clampedGain, volumeSupported: device.outputVolumeSupported)
+      mixer.outputVolume = Float(virtualVolume)
+    }
+    Volume.mutedChanged.emit(muted)
   }
 
   // MARK: - State
   typealias StoreSubscriberStateType = VolumeState
-  
-  private let changeGainThread = DispatchQueue(label: "change-volume", qos: .userInteractive)
-  private var latestChangeGainTask: DispatchWorkItem?
-  private func performOnChangeGainThread (_ code: @escaping () -> Void) {
-    latestChangeGainTask?.cancel()
-    latestChangeGainTask = DispatchWorkItem(block: code)
-    changeGainThread.async(execute: latestChangeGainTask!)
-  }
+
+  private var gainTransitionToken: TransitionToken?
+  private var balanceTransitionToken: TransitionToken?
 
   func newState(state: VolumeState) {
+    if (state.boostEnabled != boostEnabled) {
+      self.boostEnabled = state.boostEnabled
+    }
+
     if (state.balance != balance) {
-      performOnChangeGainThread { [weak self] in
-        guard self != nil else { return }
-        if (state.transition) {
-          Transition.perform(from: self!.balance, to: state.balance) { balance in
-            self!.balance = balance
-          }
-        } else {
-          self!.balance = state.balance
+      balanceTransitionToken?.cancel()
+      balanceTransitionToken = nil
+      if (state.transition) {
+        balanceTransitionToken = Transition.perform(from: self.balance, to: state.balance) { [weak self] balance in
+          self?.balance = balance
         }
+      } else {
+        self.balance = state.balance
       }
     }
     
     if (state.gain != gain) {
-      performOnChangeGainThread { [weak self] in
-        guard self != nil else { return }
-        if (state.transition) {
-          Transition.perform(from: self!.gain, to: state.gain) { [weak self] gain in
-            self?.gain = gain
-          }
-        } else {
-          self!.gain = state.gain
+      gainTransitionToken?.cancel()
+      gainTransitionToken = nil
+      if (state.transition) {
+        gainTransitionToken = Transition.perform(from: self.gain, to: state.gain) { [weak self] gain in
+          self?.gain = gain
         }
+      } else {
+        self.gain = state.gain
       }
     }
     
     if (state.muted != muted) {
-      performOnChangeGainThread { [weak self] in
-        guard self != nil else { return }
-        self!.muted = state.muted
-      }
-    }
-
-    if (state.boostEnabled != boostEnabled) {
-      self.boostEnabled = state.boostEnabled
+      self.muted = state.muted
     }
   }
   
   // MARK: - Initialization
   init () {
     Console.log("Creating Volume")
-    ({
-      self.boostEnabled = state.boostEnabled
-      self.balance = state.balance
-      self.gain = state.gain
-      self.muted = state.muted
-    })()
+    self.boostEnabled = state.boostEnabled
+    self.balance = min(max(state.balance.isFinite ? state.balance : 0, -1), 1)
+    self.gain = min(max(state.gain.isFinite ? state.gain : 1, 0), state.boostEnabled ? 2 : 1)
+    self.muted = state.muted
+    applyBalance()
+    applyGain(syncMuteState: false)
+    applyMuted()
     setupStateListener()
   }
   
@@ -189,10 +196,13 @@ class Volume: StoreSubscriber {
   }
 
   func postSetup () {
-    (gain = gain)
+    applyBalance()
+    applyGain(syncMuteState: false)
   }
 
   deinit {
+    gainTransitionToken?.cancel()
+    balanceTransitionToken?.cancel()
     Application.store.unsubscribe(self)
   }
 }
@@ -217,6 +227,10 @@ extension Volume {
     return Double(balance).remap(inMin: 0, inMax: 1, outMin: -1, outMax: 1)
   }
 
+  static var bypassMuted: Bool? {
+    return bypassDevice?.mute
+  }
+
   static func setBypassGain (_ gain: Double) {
     guard let device = bypassDevice, device.outputVolumeSupported else { return }
     // Boost needs eqMac's mixer, so without it the device tops out at 100%
@@ -232,5 +246,10 @@ extension Volume {
   static func setBypassBalance (_ balance: Double) {
     guard let device = bypassDevice, device.outputBalanceSupported else { return }
     device.setVirtualMasterBalance(Float32(balance.remap(inMin: -1, inMax: 1, outMin: 0, outMax: 1)), direction: .playback)
+  }
+
+  static func setBypassMuted (_ muted: Bool) {
+    guard let device = bypassDevice else { return }
+    device.mute = muted
   }
 }

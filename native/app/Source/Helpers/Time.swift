@@ -12,7 +12,7 @@ import Foundation
 class Time {
   static var stamp: UInt {
     get {
-      return UInt(NSDate().timeIntervalSince1970 * 1000)
+      return UInt(DispatchTime.now().uptimeNanoseconds / 1_000_000)
     }
   }
 }

@@ -48,6 +48,7 @@ class Alert {
       if (alert.runModal() == .alertFirstButtonReturn) {
         input.validateEditing()
         callback(input.stringValue == "" ? nil : input.stringValue)
+        return
       }
       callback(nil)
     }

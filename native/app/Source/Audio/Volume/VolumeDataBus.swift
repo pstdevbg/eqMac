@@ -17,6 +17,8 @@ class VolumeDataBus: DataBus {
 
   var outputCreatedListener: EventListener<Void>?
   var gainChangedListener: EventListener<Double>?
+  var balanceChangedListener: EventListener<Double>?
+  var mutedChangedListener: EventListener<Bool>?
   var boostEnabledChangedListener: EventListener<Bool>?
   
   required init (route: String, bridge: Bridge) {
@@ -30,19 +32,20 @@ class VolumeDataBus: DataBus {
     }
     
     self.on(.POST, "/gain") { data, _ in
-      let gain = data["gain"] as? Double
-      if (gain == nil || gain!.isNaN || gain! < 0.0) {
+      guard let rawGain = data["gain"] as? Double, rawGain.isFinite, rawGain >= 0.0 else {
         throw "Invalid 'gain' value, must be a positive number"
       }
+      let gain = min(rawGain, 2.0)
       if !Application.enabled {
-        Volume.setBypassGain(gain!)
-        Application.dispatchAction(VolumeAction.setGain(gain!, false))
+        let bypassGain = min(gain, 1.0)
+        Volume.setBypassGain(bypassGain)
+        Application.dispatchAction(VolumeAction.setGain(bypassGain, false))
         return "Volume Gain has been set"
       }
       let transition = data["transition"] as? Bool ?? false
-      Application.ignoreNextVolumeEvent = true
-      Application.ignoreNextDriverMuteEvent = true
-      Application.dispatchAction(VolumeAction.setGain(gain!, transition))
+      Application.suppressVolumeEvents()
+      Application.suppressDriverMuteEvents()
+      Application.dispatchAction(VolumeAction.setGain(gain, transition))
       return "Volume Gain has been set"
     }
 
@@ -51,12 +54,11 @@ class VolumeDataBus: DataBus {
     }
 
     self.on(.POST, "/gain/boost/enabled") { data, _ in
-      let boostEnabled = data["enabled"] as? Bool
-      if boostEnabled == nil {
+      guard let boostEnabled = data["enabled"] as? Bool else {
         throw "Invalid 'enabled' value, must be a boolean"
       }
 
-      Application.dispatchAction(VolumeAction.setBoostEnabled(boostEnabled!))
+      Application.dispatchAction(VolumeAction.setBoostEnabled(boostEnabled))
       return "Set"
     }
     
@@ -68,44 +70,55 @@ class VolumeDataBus: DataBus {
     }
     
     self.on(.POST, "/balance") { data, _ in
-      let balance = data["balance"] as? Float64
-      if (balance == nil || balance!.isNaN || balance! < -1 || balance! > 1.0) {
+      guard let balance = data["balance"] as? Float64, balance.isFinite, balance >= -1.0, balance <= 1.0 else {
         throw "Invalid 'balance' value, must be a floating point number"
       }
       if !Application.enabled {
-        Volume.setBypassBalance(balance!)
-        Application.dispatchAction(VolumeAction.setBalance(balance!, false))
+        Volume.setBypassBalance(balance)
+        Application.dispatchAction(VolumeAction.setBalance(balance, false))
         return "Volume Balance has been set"
       }
       let transition = data["transition"] as? Bool ?? false
-      Application.ignoreNextVolumeEvent = true
-      Application.ignoreNextDriverMuteEvent = true
-      Application.dispatchAction(VolumeAction.setBalance(balance!, transition))
+      Application.dispatchAction(VolumeAction.setBalance(balance, transition))
       return "Volume Balance has been set"
     }
     
     self.on(.GET, "/muted") { _, _ in
+      if !Application.enabled, let muted = Volume.bypassMuted {
+        return [ "muted": muted ]
+      }
       return [ "muted": self.state.muted ]
     }
     
     self.on(.POST, "/muted") { data, _ in
-      let muted = data["muted"] as? Bool
-      if (muted == nil) {
+      guard let muted = data["muted"] as? Bool else {
         throw "Invalid 'muted' value, must be a boolean"
       }
-      Application.ignoreNextVolumeEvent = true
-      Application.ignoreNextDriverMuteEvent = true
-      Application.dispatchAction(VolumeAction.setMuted(muted!))
+      if !Application.enabled {
+        Volume.setBypassMuted(muted)
+        Application.dispatchAction(VolumeAction.setMuted(muted))
+        return "Volume mute has been set"
+      }
+      Application.suppressDriverMuteEvents()
+      Application.dispatchAction(VolumeAction.setMuted(muted))
       return "Volume mute has been set"
     }
 
 
-    gainChangedListener = Volume.gainChanged.on { gain in
-      self.send(to: "/gain", data: JSON([ "gain": gain ]))
+    gainChangedListener = Volume.gainChanged.on { [weak self] gain in
+      self?.send(to: "/gain", data: JSON([ "gain": gain ]))
     }
 
-    boostEnabledChangedListener = Volume.boostEnabledChanged.on { enabled in
-      self.send(to: "/gain/boost/enabled", data: JSON([ "enabled": enabled ]))
+    balanceChangedListener = Volume.balanceChanged.on { [weak self] balance in
+      self?.send(to: "/balance", data: JSON([ "balance": balance ]))
+    }
+
+    mutedChangedListener = Volume.mutedChanged.on { [weak self] muted in
+      self?.send(to: "/muted", data: JSON([ "muted": muted ]))
+    }
+
+    boostEnabledChangedListener = Volume.boostEnabledChanged.on { [weak self] enabled in
+      self?.send(to: "/gain/boost/enabled", data: JSON([ "enabled": enabled ]))
     }
   }
 }

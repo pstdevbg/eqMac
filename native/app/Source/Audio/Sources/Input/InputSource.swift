@@ -31,10 +31,14 @@ class InputSource {
   static func requestPermission (_ callback: @escaping (Bool) -> Void) {
     if #available(OSX 10.14, *) {
       AVCaptureDevice.requestAccess(for: AVMediaType.audio) { granted in
-        callback(granted)
+        DispatchQueue.main.async {
+          callback(granted)
+        }
       }
     } else {
-      callback(true)
+      DispatchQueue.main.async {
+        callback(true)
+      }
     }
   }
 }

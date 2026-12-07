@@ -42,42 +42,53 @@ class Driver {
   }
 
   private static var showChecks: Int = 0
-  private static var showCheckQueue: DispatchQueue?
+  private static let showCheckQueue = DispatchQueue(label: "check-driver-shown", qos: .userInteractive)
 
-  static func show (_ completion: @escaping() -> Void) {
+  static func show (_ completion: @escaping() -> Void, onFailure: (() -> Void)? = nil) {
     if (hidden) {
       shown = true
-      showChecks = 0
-      showCheckQueue = DispatchQueue(label: "check-driver-shown", qos: .userInteractive)
-      showCheckQueue!.asyncAfter(deadline: .now() + .milliseconds(500)) {
-        return waitAndCheckForShown(completion)
+      showCheckQueue.async {
+        showChecks = 0
+        showCheckQueue.asyncAfter(deadline: .now() + .milliseconds(500)) {
+          waitAndCheckForShown(completion, onFailure: onFailure)
+        }
       }
     } else {
-      completion()
+      DispatchQueue.main.async {
+        completion()
+      }
     }
   }
-  private static func waitAndCheckForShown (_ completion: @escaping() -> Void) {
+
+  private static func waitAndCheckForShown (_ completion: @escaping() -> Void, onFailure: (() -> Void)? = nil) {
     showChecks += 1
     if (device == nil) {
       if (showChecks > 5) {
-        return failedToShowPrompt()
+        DispatchQueue.main.async {
+          onFailure?()
+          failedToShowPrompt()
+        }
+        return
       }
-      showCheckQueue!.asyncAfter(deadline: .now() + .milliseconds(500)) {
-        return waitAndCheckForShown(completion)
+      showCheckQueue.asyncAfter(deadline: .now() + .milliseconds(500)) {
+        waitAndCheckForShown(completion, onFailure: onFailure)
       }
       return
     }
-    showCheckQueue = nil
-    completion()
+    DispatchQueue.main.async {
+      completion()
+    }
   }
 
   private static func failedToShowPrompt () {
-    Alert.confirm(
-    title: "Driver failed to activate", message: "Unfortunately the audio driver has failed to active. You can restart eqMac and try again or quit.", okText: "Try again", cancelText: "Quit") { restart in
-      if restart {
-        return Application.restart()
-      } else {
-        return Application.quit()
+    DispatchQueue.main.async {
+      Alert.confirm(
+        title: "Driver failed to activate", message: "Unfortunately the audio driver has failed to active. You can restart eqMac and try again or quit.", okText: "Try again", cancelText: "Quit") { restart in
+        if restart {
+          return Application.restart()
+        } else {
+          return Application.quit()
+        }
       }
     }
   }
@@ -94,64 +105,71 @@ class Driver {
 
   static var name: String {
     get {
-      return device!.name
+      return device?.name ?? ""
     }
     set {
+      guard let device = Driver.device else { return }
       let size = Memory.sizeof(CFString.self)
       var name = newValue as CFString
-      checkErr(AudioObjectSetPropertyData(Driver.device!.id, &EQMDeviceCustom.addresses.name, 0, nil, size, &name))
+      var address = EQMDeviceCustom.addresses.name
+      checkErr(AudioObjectSetPropertyData(device.id, &address, 0, nil, size, &name))
     }
   }
 
   static var latency: UInt32 {
     get {
-      return Driver.device!.latency(direction: .playback)!
+      return Driver.device?.latency(direction: .playback) ?? 0
     }
     set {
+      guard let device = Driver.device else { return }
       let size = Memory.sizeof(CFNumber.self)
 
-      var newLatency = newValue
+      var newLatency = Int32(clamping: newValue)
       var latency: CFNumber = CFNumberCreate(kCFAllocatorDefault, CFNumberType.sInt32Type, &newLatency)
-      
-      checkErr(AudioObjectSetPropertyData(Driver.device!.id, &EQMDeviceCustom.addresses.latency, 0, nil, size, &latency))
+      var address = EQMDeviceCustom.addresses.latency
+
+      checkErr(AudioObjectSetPropertyData(device.id, &address, 0, nil, size, &latency))
     }
   }
 
   static var shown: Bool {
     get {
-      if Driver.device == nil { return false }
+      guard let device = Driver.device else { return false }
       var size: UInt32 = UInt32(MemoryLayout<CFBoolean>.size)
-      
       var shownBool = kCFBooleanFalse
-      
-      let err = AudioObjectGetPropertyData(Driver.device!.id, &EQMDeviceCustom.addresses.shown, 0, nil, &size, &shownBool)
-      if err == noErr {
-        return CFBooleanGetValue(shownBool!)
+      var address = EQMDeviceCustom.addresses.shown
+
+      let err = AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &shownBool)
+      if err == noErr, let value = shownBool {
+        return CFBooleanGetValue(value)
       }
-      
+
       // Workaround around a bug in the Driver where it wasn't aware of address
-      return Driver.device!.canBeDefaultDevice(direction: .playback)
+      return device.canBeDefaultDevice(direction: .playback)
     }
     set {
-      if Driver.device == nil { return }
-      
+      guard let device = Driver.device else { return }
+
       let size: UInt32 = UInt32(MemoryLayout<CFBoolean>.size)
       var shownBool: CFBoolean = newValue.cfBooleanValue
-      
-      checkErr(AudioObjectSetPropertyData(Driver.device!.id, &EQMDeviceCustom.addresses.shown, 0, nil, size, &shownBool))
+      var address = EQMDeviceCustom.addresses.shown
+
+      checkErr(AudioObjectSetPropertyData(device.id, &address, 0, nil, size, &shownBool))
     }
   }
   
   static var installedVersion: Version {
-    if Driver.device == nil { return .null }
-    var size: UInt32 = UInt32(MemoryLayout<CFString>.size)
-    
-    var version: CFString? = nil
-    
-    checkErr(AudioObjectGetPropertyData(Driver.device!.id, &EQMDeviceCustom.addresses.version, 0, nil, &size, &version))
+    guard let device = Driver.device else { return .null }
+    var size: UInt32 = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    var versionRef: Unmanaged<CFString>? = nil
+    var address = EQMDeviceCustom.addresses.version
 
-    let verStr = version as String?
-    return verStr != nil ? (Version(tolerant: verStr!) ?? .null) : .null
+    let err = AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &versionRef)
+    checkErr(err)
+
+    guard err == noErr, let verCF = versionRef?.takeRetainedValue() else { return .null }
+    let verStr = verCF as String
+    return Version(tolerant: verStr) ?? .null
   }
   
   static var isCompatible: Bool {

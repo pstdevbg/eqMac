@@ -131,7 +131,7 @@ class ApplicationDataBus: DataBus {
         "Basso",
         "Blow",
         "Bottle",
-        "From",
+        "Frog",
         "Funk",
         "Glass",
         "Hero",
@@ -144,7 +144,11 @@ class ApplicationDataBus: DataBus {
         "Tink",
       ]
 
-      guard let sound = data["name"] as? String, sounds.contains(sound) else {
+      guard let rawSound = data["name"] as? String else {
+        throw "Invalid 'name' parameter, must be a string that is one of these: \(sounds)"
+      }
+      let sound = rawSound == "From" ? "Frog" : rawSound
+      guard sounds.contains(sound) else {
         throw "Invalid 'name' parameter, must be a string that is one of these: \(sounds)"
       }
 
