@@ -11,8 +11,34 @@ import CoreAudio.AudioServerPlugIn
 import Shared
 
 class EQMStream: EQMObject {
-  static var inputActive = true
-  static var outputActive = true
+  private static var _inputActive = true
+  private static var _outputActive = true
+
+  static var inputActive: Bool {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _inputActive
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _inputActive = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
+
+  static var outputActive: Bool {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _outputActive
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _outputActive = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
   
   static func hasProperty (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress) -> Bool {
     switch address.mSelector {
@@ -66,7 +92,7 @@ class EQMStream: EQMObject {
     }
   }
   
-  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
+  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inDataSize: UInt32, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
     
     switch address.mSelector {
     case kAudioObjectPropertyBaseClass:
@@ -145,11 +171,15 @@ class EQMStream: EQMObject {
     }
   }
   
-  static func setPropertyData(client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
+  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, dataSize: UInt32, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
     switch address.mSelector {
     case kAudioStreamPropertyIsActive:
       // Changing the active state of a stream doesn't affect IO or change the structure
       // so we can just save the state and send the notification.
+      guard dataSize >= Memory.sizeof(UInt32.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
+
       let activeInt = data.load(as: UInt32.self)
       let active = activeInt != 0
       
@@ -184,10 +214,22 @@ class EQMStream: EQMObject {
       // RequestConfigChange/PerformConfigChange machinery. Note that because this
       // device only supports 2 channel 32 bit float data, the only thing that can
       // change is the sample rate.
-      
+      guard dataSize >= Memory.sizeof(AudioStreamBasicDescription.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
+
       let newDescription = data.load(as: AudioStreamBasicDescription.self)
-      
-      if kEQMDeviceSupportedSampleRates.contains(newDescription.mSampleRate) {
+      let expectedFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked
+
+      if !kEQMDeviceSupportedSampleRates.contains(newDescription.mSampleRate)
+        || newDescription.mFormatID != kAudioFormatLinearPCM
+        || newDescription.mFormatFlags != expectedFlags
+        || newDescription.mBytesPerPacket != kBytesPerFrame
+        || newDescription.mFramesPerPacket != 1
+        || newDescription.mBytesPerFrame != kBytesPerFrame
+        || newDescription.mChannelsPerFrame != kChannelCount
+        || newDescription.mBitsPerChannel != kBitsPerChannel
+      {
         return kAudioDeviceUnsupportedFormatError
       }
       
@@ -195,8 +237,9 @@ class EQMStream: EQMObject {
       if EQMDevice.sampleRate != newDescription.mSampleRate {
         // we dispatch this so that the change can happen asynchronously
         DispatchQueue.global(qos: .default).async {
-          _ = EQMDriver.host?.pointee.RequestDeviceConfigurationChange(
-            EQMDriver.host!,
+          guard let host = EQMDriver.host else { return }
+          _ = host.pointee.RequestDeviceConfigurationChange(
+            host,
             kObjectID_Device,
             UInt64(newDescription.mSampleRate),
             nil

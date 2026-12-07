@@ -12,29 +12,119 @@ import Atomics
 import Shared
 
 class EQMDevice: EQMObject {
-  static var name = kEQMDeviceDefaultName
-  static var sampleRate = kDefaultSampleRate
-  static var running = false
-  static var shown = false {
-    didSet {
-      if (oldValue != shown) {
+  private static var _name = kEQMDeviceDefaultName
+  private static var _sampleRate = kDefaultSampleRate
+  private static var _shown = false
+  private static var _latency: UInt32 = 0
+
+  static var name: String {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _name
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _name = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
+
+  static var sampleRate: Float64 {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _sampleRate
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _sampleRate = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
+
+  /// Accessor for callers that already hold EQMDriver.mutex.
+  static var sampleRateLocked: Float64 {
+    get { return _sampleRate }
+    set { _sampleRate = newValue }
+  }
+
+  static var running = ManagedAtomic<Bool>(false)
+
+  static var shown: Bool {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _shown
+    }
+    set {
+      EQMDriver.mutex.lock()
+      let changed = (_shown != newValue)
+      _shown = newValue
+      EQMDriver.mutex.unlock()
+
+      if changed {
         EQMDriver.propertiesUpdated(
           objectId: kObjectID_Device,
           changedProperties: [
+            AudioObjectPropertyAddress(
+              mSelector: kAudioDevicePropertyIsHidden,
+              mScope: kAudioObjectPropertyScopeGlobal,
+              mElement: kAudioObjectPropertyElementMaster
+            ),
+            AudioObjectPropertyAddress(
+              mSelector: EQMDeviceCustom.properties.shown,
+              mScope: kAudioObjectPropertyScopeGlobal,
+              mElement: kAudioObjectPropertyElementMaster
+            )
           ]
         )
       }
     }
   }
-  static var latency: UInt32 = 0
-  static var ioCounter = ManagedAtomic<UInt64>(0)
+
+  static var latency: UInt32 {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _latency
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _latency = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
+
+  private static var ioCount: UInt64 = 0
+  private static var hostTicksPerFrame: Float64 = 0
   static var anchorHostTime: UInt64 = 0
   static var anchorSampleTime: UInt64 = 0
   static var timestampCount: UInt64 = 0
+  static var clockSeed: UInt64 = 1
   static let ioMutex = Mutex()
 
   static let ringBufferSize: UInt32 = 16384
   static var ringBuffer: UnsafeMutablePointer<Float32>?
+  private static var hasWrittenMix = false
+  private static var validStartSampleTime: Int = 0
+  private static var validEndSampleTime: Int = 0
+
+  static func updateClock (hostTicksPerFrame newHostTicksPerFrame: Float64, incrementSeed: Bool) {
+    ioMutex.lock()
+    defer { ioMutex.unlock() }
+
+    hostTicksPerFrame = newHostTicksPerFrame
+    timestampCount = 0
+    anchorSampleTime = 0
+    anchorHostTime = mach_absolute_time()
+    if incrementSeed {
+      clockSeed &+= 1
+      if clockSeed == 0 {
+        clockSeed = 1
+      }
+    }
+  }
 
   static func getDescription (for samplingRate: Float64) -> AudioStreamBasicDescription {
     return AudioStreamBasicDescription(
@@ -114,8 +204,8 @@ class EQMDevice: EQMObject {
     case kAudioObjectPropertyManufacturer: return Memory.sizeof(CFString.self)
     case kAudioObjectPropertyOwnedObjects:
       switch (address.mScope) {
-      case kAudioObjectPropertyScopeGlobal: return 8 * Memory.sizeof(AudioObjectID.self)
-      case kAudioObjectPropertyScopeInput: return 4 * Memory.sizeof(AudioObjectID.self)
+      case kAudioObjectPropertyScopeGlobal: return 5 * Memory.sizeof(AudioObjectID.self)
+      case kAudioObjectPropertyScopeInput: return 1 * Memory.sizeof(AudioObjectID.self)
       case kAudioObjectPropertyScopeOutput: return 4 * Memory.sizeof(AudioObjectID.self)
       default:
         return nil
@@ -145,10 +235,8 @@ class EQMDevice: EQMObject {
     case kAudioDevicePropertyIsHidden: return Memory.sizeof(UInt32.self)
     case kAudioDevicePropertyPreferredChannelsForStereo: return 2 * Memory.sizeof(UInt32.self)
     case kAudioDevicePropertyPreferredChannelLayout:
-      let layoutSize = Memory.sizeof(AudioChannelLayout.self)
-      // Layout will already contain size for 1 channel description
-      let channelsSize = Memory.sizeof(AudioChannelDescription.self) * kChannelCount - 1
-      return layoutSize + channelsSize
+      let headerSize = UInt32(MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 12)
+      return headerSize + kChannelCount * Memory.sizeof(AudioChannelDescription.self)
 
     case kAudioDevicePropertyZeroTimeStampPeriod: return Memory.sizeof(UInt32.self)
     case kAudioDevicePropertyIcon: return Memory.sizeof(CFURL.self)
@@ -165,7 +253,7 @@ class EQMDevice: EQMObject {
     }
   }
 
-  static func getPropertyData (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
+  static func getPropertyData (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, inDataSize: UInt32, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
     switch address.mSelector {
     case kAudioObjectPropertyBaseClass:
       // The base class for kAudioDeviceClassID is kAudioObjectClassID
@@ -254,9 +342,8 @@ class EQMDevice: EQMObject {
       // device list. In the case of this device, it will always be alive.
       return .integer(1)
     case kAudioDevicePropertyDeviceIsRunning:
-      // This property returns whether or not IO is running for the device. Note that
-      // we need to take both the state lock to check this value for thread safety.
-      return .integer(running ? 1 : 0)
+      // This property returns whether or not IO is running for the device.
+      return .integer(running.load(ordering: .acquiring) ? 1 : 0)
     case kAudioDevicePropertyDeviceCanBeDefaultDevice:
       // This property returns whether or not the device wants to be able to be the
       // default device for content. This is the device that iTunes and QuickTime
@@ -293,10 +380,10 @@ class EQMDevice: EQMObject {
         return .objectIDList([ kObjectID_Stream_Input, kObjectID_Stream_Output ])
       case kAudioObjectPropertyScopeInput:
         // input scope means just the objects on the input side
-        return .audioObjectID(kObjectID_Stream_Input)
+        return .objectIDList([ kObjectID_Stream_Input ])
       case kAudioObjectPropertyScopeOutput:
         // output scope means just the objects on the output side
-        return .audioObjectID(kObjectID_Stream_Output)
+        return .objectIDList([ kObjectID_Stream_Output ])
       default:
         return .null()
       }
@@ -344,35 +431,35 @@ class EQMDevice: EQMObject {
 
     case kAudioDevicePropertyPreferredChannelLayout:
       // This property returns the default AudioChannelLayout to use for the device
-      // by default. For this device, we return a stereo ACL.
-      // calcualte how big the
-      let channelDescriptionsPtr = UnsafeMutablePointer<AudioChannelDescription>.allocate(capacity: Int(kChannelCount))
-
-      for channelNumber in 0 ..< Int(kChannelCount) {
-        channelDescriptionsPtr[channelNumber] = AudioChannelDescription(
-          mChannelLabel: AudioChannelLabel(channelNumber),
+      // by default. For this device, we return a stereo ACL (Left=1, Right=2).
+      let descriptions = (0 ..< Int(kChannelCount)).map { channelIndex in
+        AudioChannelDescription(
+          mChannelLabel: AudioChannelLabel(channelIndex + 1),
           mChannelFlags: AudioChannelFlags(rawValue: 0),
           mCoordinates: (0, 0, 0)
         )
       }
 
-      let channelLayout = AudioChannelLayout(
-        mChannelLayoutTag: kAudioChannelLayoutTag_UseChannelDescriptions,
-        mChannelBitmap: AudioChannelBitmap(rawValue: 0),
-        mNumberChannelDescriptions: kChannelCount,
-        mChannelDescriptions: channelDescriptionsPtr.pointee
+      return .channelLayout(
+        EQMChannelLayout(
+          tag: kAudioChannelLayoutTag_UseChannelDescriptions,
+          bitmap: AudioChannelBitmap(rawValue: 0),
+          descriptions: descriptions
+        )
       )
-
-      return .channelLayout(channelLayout)
     case kAudioDevicePropertyZeroTimeStampPeriod:
       // This property returns how many frames the HAL should expect to see between
       // successive sample times in the zero time stamps this device provides.
       return .integer(ringBufferSize)
     case kAudioDevicePropertyIcon:
       // This is a CFURL that points to the device's Icon in the plug-in's resource bundle.
-      let bundle = CFBundleGetBundleWithIdentifier(DRIVER_BUNDLE_ID as CFString)
-      let url = CFBundleCopyResourceURL(bundle, "icon.icns" as CFString, nil, nil)
-      return .url(url!)
+      guard
+        let bundle = CFBundleGetBundleWithIdentifier(DRIVER_BUNDLE_ID as CFString),
+        let url = CFBundleCopyResourceURL(bundle, "icon.icns" as CFString, nil, nil)
+      else {
+        return nil
+      }
+      return .url(url)
     case kAudioObjectPropertyCustomPropertyInfoList:
       // This property returns an array of AudioServerPlugInCustomPropertyInfo's that
       // describe the type of data used by any custom properties.
@@ -401,27 +488,39 @@ class EQMDevice: EQMObject {
 
       return .customPropertyInfoList(customProperties)
     case EQMDeviceCustom.properties.version:
-      let version = CFCopyDescription(
-        CFBundleGetValueForInfoDictionaryKey(
-          CFBundleGetBundleWithIdentifier(DRIVER_BUNDLE_ID as CFString),
-          kCFBundleVersionKey
-        )
-      )
-      return .string(version!)
+      guard
+        let bundle = CFBundleGetBundleWithIdentifier(DRIVER_BUNDLE_ID as CFString),
+        let rawVersion = CFBundleGetValueForInfoDictionaryKey(bundle, kCFBundleVersionKey)
+      else {
+        return nil
+      }
+      if CFGetTypeID(rawVersion) == CFStringGetTypeID() {
+        return .string(rawVersion as! CFString)
+      }
+      guard let version = CFCopyDescription(rawVersion) else {
+        return nil
+      }
+      return .string(version)
     case EQMDeviceCustom.properties.shown:
       return .bool(shown ? kCFBooleanTrue : kCFBooleanFalse)
+    case EQMDeviceCustom.properties.latency:
+      return .cfPropertyList(NSNumber(value: latency))
+    case EQMDeviceCustom.properties.name:
+      return .string(name as CFString)
     default: return nil
     }
   }
 
-  static func setPropertyData(client: EQMClient?, objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
+  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, dataSize: UInt32, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
     switch address.mSelector {
 
     case kAudioDevicePropertyNominalSampleRate:
       // Changing the sample rate needs to be handled via the
       // RequestConfigChange/PerformConfigChange machinery.
+      guard dataSize >= Memory.sizeof(Float64.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
 
-      // check the arguments
       let newSampleRate = data.load(as: Float64.self)
 
       if !kEQMDeviceSupportedSampleRates.contains(newSampleRate) {
@@ -432,8 +531,9 @@ class EQMDevice: EQMObject {
       if (sampleRate != newSampleRate) {
         // we dispatch this so that the change can happen asynchronously
         DispatchQueue.global(qos: .default).async {
-          _ = EQMDriver.host?.pointee.RequestDeviceConfigurationChange(
-            EQMDriver.host!,
+          guard let host = EQMDriver.host else { return }
+          _ = host.pointee.RequestDeviceConfigurationChange(
+            host,
             kObjectID_Device,
             UInt64(newSampleRate),
             nil
@@ -446,51 +546,133 @@ class EQMDevice: EQMObject {
     case EQMDeviceCustom.properties.shown:
       // Only allow eqMac app to set this property
       guard client?.bundleId == APP_BUNDLE_ID else { return noErr }
+      guard dataSize >= Memory.sizeof(CFBoolean.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
+      guard let rawRef = data.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee else {
+        return kAudioHardwareIllegalOperationError
+      }
+      let cfRef: CFTypeRef = Unmanaged<AnyObject>.fromOpaque(rawRef).takeUnretainedValue()
+      guard CFGetTypeID(cfRef) == CFBooleanGetTypeID() else {
+        return kAudioHardwareIllegalOperationError
+      }
 
-      let shownRef = data.load(as: CFBoolean.self)
+      let shownRef = cfRef as! CFBoolean
       let newShown = CFBooleanGetValue(shownRef)
 
-      if newShown == shown { return noErr }
+      EQMDriver.mutex.lock()
+      let changed = (_shown != newShown)
+      if changed {
+        _shown = newShown
+      }
+      EQMDriver.mutex.unlock()
 
-      shown = newShown
+      if changed {
+        changedProperties.append(
+          AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyIsHidden,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMaster
+          )
+        )
+        changedProperties.append(
+          AudioObjectPropertyAddress(
+            mSelector: EQMDeviceCustom.properties.shown,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMaster
+          )
+        )
+      }
 
       return noErr
 
     case EQMDeviceCustom.properties.latency:
       // Only allow eqMac app to set this property
       guard client?.bundleId == APP_BUNDLE_ID else { return noErr }
-
-      let newLatencyRef = data.load(as: CFNumber.self)
-      var newLatency: Int32 = 0
-      CFNumberGetValue(newLatencyRef, .sInt32Type, &newLatency)
-
-      if latency != newLatency {
-        latency = UInt32(newLatency)
+      guard dataSize >= Memory.sizeof(CFNumber.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
+      guard let rawRef = data.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee else {
+        return kAudioHardwareIllegalOperationError
+      }
+      let cfRef: CFTypeRef = Unmanaged<AnyObject>.fromOpaque(rawRef).takeUnretainedValue()
+      guard CFGetTypeID(cfRef) == CFNumberGetTypeID() else {
+        return kAudioHardwareIllegalOperationError
       }
 
-      changedProperties.append(
-        AudioObjectPropertyAddress(
-          mSelector: kAudioDevicePropertyLatency,
-          mScope: kAudioObjectPropertyScopeOutput,
-          mElement: kAudioObjectPropertyElementMaster
+      let newLatencyRef = cfRef as! CFNumber
+      var newLatency: Int32 = 0
+      guard CFNumberGetValue(newLatencyRef, .sInt32Type, &newLatency) else {
+        return kAudioHardwareIllegalOperationError
+      }
+      guard newLatency >= 0 else {
+        return kAudioHardwareIllegalOperationError
+      }
+
+      let validLatency = UInt32(newLatency)
+
+      EQMDriver.mutex.lock()
+      let changed = (_latency != validLatency)
+      if changed {
+        _latency = validLatency
+      }
+      EQMDriver.mutex.unlock()
+
+      if changed {
+        changedProperties.append(
+          AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyLatency,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMaster
+          )
         )
-      )
+        changedProperties.append(
+          AudioObjectPropertyAddress(
+            mSelector: EQMDeviceCustom.properties.latency,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMaster
+          )
+        )
+      }
       return noErr
+
     case EQMDeviceCustom.properties.name:
       // Only allow eqMac app to set this property
       guard client?.bundleId == APP_BUNDLE_ID else { return noErr }
+      guard dataSize >= Memory.sizeof(CFString.self) else {
+        return kAudioHardwareBadPropertySizeError
+      }
+      guard let rawRef = data.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee else {
+        return kAudioHardwareIllegalOperationError
+      }
+      let cfRef: CFTypeRef = Unmanaged<AnyObject>.fromOpaque(rawRef).takeUnretainedValue()
+      guard CFGetTypeID(cfRef) == CFStringGetTypeID() else {
+        return kAudioHardwareIllegalOperationError
+      }
 
-      var newName = data.load(as: CFString.self) as String
+      var newName = (cfRef as! CFString) as String
+      if newName.isEmpty {
+        newName = kEQMDeviceDefaultName
+      }
 
-      if name != newName {
-        if newName == "" {
-          newName = kEQMDeviceDefaultName
-        }
-        name = newName
+      EQMDriver.mutex.lock()
+      let changed = (_name != newName)
+      if changed {
+        _name = newName
+      }
+      EQMDriver.mutex.unlock()
 
+      if changed {
         changedProperties.append(
           .init(
             mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMaster
+          )
+        )
+        changedProperties.append(
+          .init(
+            mSelector: EQMDeviceCustom.properties.name,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMaster
           )
@@ -503,153 +685,208 @@ class EQMDevice: EQMObject {
   }
 
   static func startIO () -> OSStatus {
-    let ioCount = ioCounter.load(ordering: .relaxed)
+    ioMutex.lock()
+    defer { ioMutex.unlock() }
 
     // Reached max amount of possible IOs
     if ioCount == UInt64.max {
       return kAudioHardwareIllegalOperationError
     }
 
-    ioMutex.lock()
-
-    // If IO is not running we need start it and init all the important vars
+    // If IO is not running we need to start it and init all the important vars
     if ioCount == 0 {
-      running = true
+      running.store(true, ordering: .releasing)
       timestampCount = 0
       anchorSampleTime = 0
       anchorHostTime = mach_absolute_time()
-      ringBuffer?.deallocate()
-      ringBuffer = UnsafeMutablePointer<Float32>.allocate(capacity: Int(ringBufferSize * 4 * kChannelCount))
-    } else {
-      // IO already running so increment the counter
-      ioCounter.wrappingIncrement(ordering: .relaxed)
+      clockSeed &+= 1
+      if clockSeed == 0 {
+        clockSeed = 1
+      }
+      hasWrittenMix = false
+      validStartSampleTime = 0
+      validEndSampleTime = 0
+
+      let capacity = Int(ringBufferSize * kChannelCount)
+      if let existing = ringBuffer {
+        existing.deinitialize(count: capacity)
+        existing.deallocate()
+      }
+      let newBuffer = UnsafeMutablePointer<Float32>.allocate(capacity: capacity)
+      newBuffer.initialize(repeating: 0, count: capacity)
+      ringBuffer = newBuffer
     }
-    
-    ioMutex.unlock()
+
+    ioCount += 1
 
     return noErr
   }
 
   static func stopIO () -> OSStatus {
+    ioMutex.lock()
+    defer { ioMutex.unlock() }
+
     // If IO is not running it's an invalid call
-    if !running {
+    if ioCount == 0 {
       return kAudioHardwareIllegalOperationError
     }
 
-    var ioCount = ioCounter.load(ordering: .relaxed)
-
-    if ioCount > 0 {
-      ioCount = ioCounter.wrappingDecrementThenLoad(ordering: .relaxed)
-    }
-
-    ioMutex.lock()
+    ioCount -= 1
 
     // If IO reached zero deinit
     if ioCount == 0 {
-      running = false
-      ringBuffer?.deallocate()
-      ringBuffer = nil
+      running.store(false, ordering: .releasing)
+      hasWrittenMix = false
+      validStartSampleTime = 0
+      validEndSampleTime = 0
+      if let existing = ringBuffer {
+        let capacity = Int(ringBufferSize * kChannelCount)
+        existing.deinitialize(count: capacity)
+        existing.deallocate()
+        ringBuffer = nil
+      }
     }
-    
-    ioMutex.unlock()
 
     return noErr
   }
 
   static func getZeroTimeStamp (outSampleTime: UnsafeMutablePointer<Float64>, outHostTime: UnsafeMutablePointer<UInt64>, outSeed: UnsafeMutablePointer<UInt64>) -> OSStatus {
-
     ioMutex.lock()
+    defer { ioMutex.unlock() }
 
     // get the current host time
     let currentHostTime = mach_absolute_time()
 
     // calculate the next host time
-    let hostTicksPerRingBuffer = EQMDriver.hostTicksPerFrame! * Float64(ringBufferSize)
-    let hostTicksOffset = Float64(timestampCount + 1) * hostTicksPerRingBuffer
-    let nextHostTime = anchorHostTime + UInt64(hostTicksOffset)
+    let hostTicksPerRingBuffer = hostTicksPerFrame * Float64(ringBufferSize)
 
-    if nextHostTime <= currentHostTime {
-      timestampCount += 1
+    if hostTicksPerRingBuffer > 0 && currentHostTime > anchorHostTime {
+      let elapsedPeriods = UInt64(Float64(currentHostTime - anchorHostTime) / hostTicksPerRingBuffer)
+      if elapsedPeriods > timestampCount {
+        timestampCount = elapsedPeriods
+      }
     }
 
-    outSampleTime.pointee = Float64(timestampCount * UInt64(ringBufferSize))
-    outHostTime.pointee = anchorHostTime + timestampCount * UInt64(hostTicksPerRingBuffer)
-    outSeed.pointee = 1
-
-    ioMutex.unlock()
+    outSampleTime.pointee = Float64(timestampCount) * Float64(ringBufferSize)
+    outHostTime.pointee = anchorHostTime + UInt64(Float64(timestampCount) * hostTicksPerRingBuffer)
+    outSeed.pointee = clockSeed
 
     return noErr
   }
 
   static func doIO (client: EQMClient?, operationID: UInt32, sample: UnsafeMutablePointer<Float32>, cycleInfo: AudioServerPlugInIOCycleInfo, frameSize: UInt32) -> OSStatus {
+    let frameCount = Int(frameSize)
+    guard frameCount > 0 else {
+      return noErr
+    }
+
+    ioMutex.lock()
+    defer { ioMutex.unlock() }
 
     guard let buffer = ringBuffer else {
       return noErr
     }
 
-    ioMutex.lock()
+    let size = Int(ringBufferSize)
+    let channels = Int(kChannelCount)
+    let isMuted = EQMControl.muted
 
     switch operationID {
     // Store
     case AudioServerPlugInIOOperation.writeMix.rawValue:
-      let sampleTime = Int(cycleInfo.mOutputTime.mSampleTime)
-      for frame in 0 ..< frameSize {
-        for channel in 0 ..< kChannelCount {
-          let readFrame = Int(frame * kChannelCount + channel)
+      let writeStart = Int(cycleInfo.mOutputTime.mSampleTime)
+      let writeEnd = writeStart + frameCount
 
-          if EQMControl.muted {
-            // Muted
-            sample[readFrame] = 0
+      if !hasWrittenMix {
+        hasWrittenMix = true
+        validStartSampleTime = writeStart
+        validEndSampleTime = writeEnd
+      } else {
+        if writeStart > validEndSampleTime {
+          let gap = writeStart - validEndSampleTime
+          if gap >= size {
+            validStartSampleTime = writeStart
+          } else {
+            for gapPos in validEndSampleTime ..< writeStart {
+              let rem = ((gapPos % size) + size) % size
+              let base = rem * channels
+              for channel in 0 ..< channels {
+                buffer[base + channel] = 0
+              }
+            }
           }
+        } else if writeStart < validStartSampleTime {
+          if validEndSampleTime - writeStart > size {
+            validStartSampleTime = writeStart
+            validEndSampleTime = writeEnd
+          } else {
+            if writeEnd < validStartSampleTime {
+              for gapPos in writeEnd ..< validStartSampleTime {
+                let rem = ((gapPos % size) + size) % size
+                let base = rem * channels
+                for channel in 0 ..< channels {
+                  buffer[base + channel] = 0
+                }
+              }
+            }
+            validStartSampleTime = writeStart
+          }
+        }
 
-          let writePosition = sampleTime + Int(frame)
-          let writeRemainder = writePosition % Int(ringBufferSize)
-          let writeFrame = writeRemainder * Int(kChannelCount) + Int(channel)
-          buffer[writeFrame] += sample[readFrame]
+        if writeEnd > validEndSampleTime {
+          validEndSampleTime = writeEnd
+        }
+        if validEndSampleTime - validStartSampleTime > size {
+          validStartSampleTime = validEndSampleTime - size
+        }
+      }
 
-          // Clean up buffer
-          let cleanCleanPosition = sampleTime + Int(frame) + 8192
-          let cleanRemainder = cleanCleanPosition % Int(ringBufferSize)
-          let cleanFrame = cleanRemainder * Int(kChannelCount) + Int(channel)
-          buffer[cleanFrame] = 0
+      for frame in 0 ..< frameCount {
+        let pos = writeStart + frame
+        let rem = ((pos % size) + size) % size
+        let bufBase = rem * channels
+        let sampleBase = frame * channels
+
+        if isMuted {
+          for channel in 0 ..< channels {
+            buffer[bufBase + channel] = 0
+          }
+        } else {
+          for channel in 0 ..< channels {
+            buffer[bufBase + channel] = sample[sampleBase + channel]
+          }
         }
       }
 
       // Make output buffer silent
-      sample.assign(repeating: 0, count: Int(frameSize * kChannelCount))
+      sample.update(repeating: 0, count: frameCount * channels)
 
-      break
     // Read
     case AudioServerPlugInIOOperation.readInput.rawValue:
-      let sampleTime = Int(cycleInfo.mInputTime.mSampleTime)
-      for frame in 0 ..< frameSize {
-        for channel in 0 ..< kChannelCount {
-          let writeFrame = Int(frame * kChannelCount + channel)
+      if isMuted || !hasWrittenMix {
+        sample.update(repeating: 0, count: frameCount * channels)
+      } else {
+        let readStart = Int(cycleInfo.mInputTime.mSampleTime)
+        for frame in 0 ..< frameCount {
+          let pos = readStart + frame
+          let sampleBase = frame * channels
 
-          if EQMControl.muted {
-            sample[writeFrame] = 0
+          if pos >= validStartSampleTime && pos < validEndSampleTime {
+            let rem = ((pos % size) + size) % size
+            let bufBase = rem * channels
+            for channel in 0 ..< channels {
+              sample[sampleBase + channel] = buffer[bufBase + channel]
+            }
           } else {
-            let readPosition = sampleTime + Int(frame)
-            let readRemainder = readPosition % Int(ringBufferSize)
-            let readFrame = readRemainder * Int(kChannelCount) + Int(channel)
-            sample[writeFrame] = buffer[readFrame]
+            for channel in 0 ..< channels {
+              sample[sampleBase + channel] = 0
+            }
           }
-
-          // Clean up buffer
-          let cleanPosition = sampleTime + Int(frame) - Int(ringBufferSize)
-          if (cleanPosition > -1) {
-            let cleanRemainder = cleanPosition % Int(ringBufferSize)
-            let cleanFrame = cleanRemainder * Int(kChannelCount) + Int(channel)
-            buffer[cleanFrame] = 0
-          }
-
         }
       }
-      break
+
     default: break
     }
-
-    ioMutex.unlock()
 
     return noErr
   }

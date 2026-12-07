@@ -10,10 +10,10 @@ import Foundation
 import CoreAudio.AudioServerPlugIn
 
 // MARK: - Pure Functions
-func log (_ msg: String) {
+func log (_ msg: @autoclosure () -> String) {
   if DEBUG {
-    let message = "coreaudiod: eqMac - \(msg)"
-    NSLog(message)
+    let message = "coreaudiod: eqMac - \(msg())"
+    NSLog("%@", message)
   }
 }
 

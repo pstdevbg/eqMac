@@ -8,11 +8,34 @@
 
 import Foundation
 import CoreAudio.AudioServerPlugIn
+import Atomics
 import Shared
 
 class EQMControl: EQMObject {
-  static var volume: Float32 = 1
-  static var muted = false
+  private static var _volume: Float32 = 1
+  private static let _muted = ManagedAtomic<Bool>(false)
+
+  static var volume: Float32 {
+    get {
+      EQMDriver.mutex.lock()
+      defer { EQMDriver.mutex.unlock() }
+      return _volume
+    }
+    set {
+      EQMDriver.mutex.lock()
+      _volume = newValue
+      EQMDriver.mutex.unlock()
+    }
+  }
+
+  static var muted: Bool {
+    get {
+      return _muted.load(ordering: .acquiring)
+    }
+    set {
+      _muted.store(newValue, ordering: .releasing)
+    }
+  }
 
   static func hasProperty (objectID: AudioObjectID?, address: AudioObjectPropertyAddress) -> Bool {
     switch(objectID) {
@@ -138,7 +161,7 @@ class EQMControl: EQMObject {
     }
   }
 
-  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
+  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inDataSize: UInt32, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
     switch objectID {
     case kObjectID_Volume_Output_Master:
       switch address.mSelector {
@@ -193,10 +216,11 @@ class EQMControl: EQMObject {
         )
       case kAudioLevelControlPropertyConvertScalarToDecibels:
         // This takes the scalar value in outData and converts it to dB.
-        guard var scalar = inData?.assumingMemoryBound(to: Float32?.self).pointee else {
+        guard inDataSize >= Memory.sizeof(Float32.self), let inData = inData else {
           return .float32(0)
         }
 
+        var scalar = inData.load(as: Float32.self)
         scalar = scalar.clamp(min: 0, max: 1)
 
         let decibel = VolumeConverter.toDecibel(VolumeConverter.fromScalar(scalar))
@@ -204,11 +228,11 @@ class EQMControl: EQMObject {
         return .float32(decibel)
       case kAudioLevelControlPropertyConvertDecibelsToScalar:
         // This takes the dB value in outData and converts it to scalar.
-
-        guard var decibel = inData?.assumingMemoryBound(to: Float32?.self).pointee else {
+        guard inDataSize >= Memory.sizeof(Float32.self), let inData = inData else {
           return .float32(0)
         }
 
+        var decibel = inData.load(as: Float32.self)
         decibel = decibel.clamp(min: kMinVolumeDB, max: kMaxVolumeDB)
 
         let scalar = VolumeConverter.toScalar(VolumeConverter.fromDecibel(decibel))
@@ -292,7 +316,7 @@ class EQMControl: EQMObject {
         // case, only that number of items will be returned
 
         // eqMac only has 1 Source
-        return .integer(0)
+        return .integerList([ 0 ])
       case kAudioSelectorControlPropertyItemName:
         // This returns the user-readable name for the selector item in the qualifier
         return .string(EQMDevice.name as CFString)
@@ -302,20 +326,30 @@ class EQMControl: EQMObject {
     }
   }
 
-  static func setPropertyData(client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
+  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, dataSize: UInt32, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
     switch objectID {
     case kObjectID_Volume_Output_Master:
       switch address.mSelector {
       case kAudioLevelControlPropertyScalarValue:
         // For the scalar volume, we clamp the new value to [0, 1]. Note that if this
         // value changes, it implies that the dB value changed too.
+        guard dataSize >= Memory.sizeof(Float32.self) else {
+          return kAudioHardwareBadPropertySizeError
+        }
+
         let scalar = data.load(as: Float32.self)
 
         var newVolume = VolumeConverter.fromScalar(scalar)
         newVolume = newVolume.clamp(min: 0.0, max: 1.0)
 
-        if volume != newVolume {
-          volume = newVolume
+        EQMDriver.mutex.lock()
+        let changed = (_volume != newVolume)
+        if changed {
+          _volume = newVolume
+        }
+        EQMDriver.mutex.unlock()
+
+        if changed {
           changedProperties.append(
             AudioObjectPropertyAddress(
               mSelector: kAudioLevelControlPropertyScalarValue,
@@ -339,15 +373,24 @@ class EQMControl: EQMObject {
         // For the dB value, we first convert it to a scalar value since that is how
         // the value is tracked. Note that if this value changes, it implies that the
         // scalar value changes as well.
+        guard dataSize >= Memory.sizeof(Float32.self) else {
+          return kAudioHardwareBadPropertySizeError
+        }
+
         var decibel = data.load(as: Float32.self)
         decibel = decibel.clamp(min: kMinVolumeDB, max: kMaxVolumeDB)
 
         var newVolume = VolumeConverter.fromDecibel(decibel)
         newVolume = newVolume.clamp(min: 0.0, max: 1.0)
 
-        if volume != newVolume {
-          volume = newVolume
+        EQMDriver.mutex.lock()
+        let changed = (_volume != newVolume)
+        if changed {
+          _volume = newVolume
+        }
+        EQMDriver.mutex.unlock()
 
+        if changed {
           changedProperties.append(
             AudioObjectPropertyAddress(
               mSelector: kAudioLevelControlPropertyScalarValue,
@@ -373,13 +416,15 @@ class EQMControl: EQMObject {
     case kObjectID_Mute_Output_Master:
       switch address.mSelector {
       case kAudioBooleanControlPropertyValue:
+        guard dataSize >= Memory.sizeof(UInt32.self) else {
+          return kAudioHardwareBadPropertySizeError
+        }
+
         let mutedInt = data.load(as: UInt32.self)
+        let newMuted = mutedInt != 0
 
-        let newMuted = mutedInt == 1
-
-        if (muted != newMuted) {
-          muted = newMuted
-
+        let oldMuted = _muted.exchange(newMuted, ordering: .acquiringAndReleasing)
+        if oldMuted != newMuted {
           changedProperties.append(
             AudioObjectPropertyAddress(
               mSelector: kAudioBooleanControlPropertyValue,
@@ -397,6 +442,9 @@ class EQMControl: EQMObject {
       //    case kObjectID_DataDestination_PlayThru_Master:
       switch address.mSelector {
       case kAudioSelectorControlPropertyCurrentItem:
+        guard dataSize >= Memory.sizeof(UInt32.self) else {
+          return kAudioHardwareBadPropertySizeError
+        }
         // For selector controls, we check to make sure the requested value is in the
         // available items list and just store the value.
         return noErr

@@ -11,7 +11,7 @@ import CoreAudio.AudioServerPlugIn
 import Shared
 
 class EQMPlugIn: EQMObject {
-  static let id = AudioObjectID(DRIVER_BUNDLE_ID)!
+  static let id: AudioObjectID = kObjectID_PlugIn
   
   static func hasProperty (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress) -> Bool {
     switch address.mSelector {
@@ -40,15 +40,15 @@ class EQMPlugIn: EQMObject {
     case kAudioObjectPropertyClass: return Memory.sizeof(AudioClassID.self)
     case kAudioObjectPropertyOwner: return Memory.sizeof(AudioObjectID.self)
     case kAudioObjectPropertyManufacturer: return Memory.sizeof(CFString.self)
-    case kAudioObjectPropertyOwnedObjects: return Memory.sizeof(AudioClassID.self)
-    case kAudioPlugInPropertyDeviceList: return Memory.sizeof(AudioClassID.self)
+    case kAudioObjectPropertyOwnedObjects: return Memory.sizeof(AudioObjectID.self)
+    case kAudioPlugInPropertyDeviceList: return Memory.sizeof(AudioObjectID.self)
     case kAudioPlugInPropertyTranslateUIDToDevice: return Memory.sizeof(AudioObjectID.self)
     case kAudioPlugInPropertyResourceBundle: return  Memory.sizeof(CFString.self)
     default: return nil
     }
   }
   
-  static func getPropertyData (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
+  static func getPropertyData (objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, inDataSize: UInt32, inData: UnsafeRawPointer?) -> EQMObjectProperty? {
     switch address.mSelector {
     case kAudioObjectPropertyBaseClass:
       // The base class for kAudioPlugInClassID is kAudioObjectClassID
@@ -73,7 +73,18 @@ class EQMPlugIn: EQMObject {
       // just the one device. Note that it is not an error if the string in the
       // qualifier doesn't match any devices. In such case, kAudioObjectUnknown is
       // the object ID to return.
-      let uid = inData?.assumingMemoryBound(to: CFString?.self).pointee
+      guard
+        inDataSize >= Memory.sizeof(CFString.self),
+        let inData = inData,
+        let rawRef = inData.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee
+      else {
+        return .audioObjectID(kAudioObjectUnknown)
+      }
+      let cfRef: CFTypeRef = Unmanaged<AnyObject>.fromOpaque(rawRef).takeUnretainedValue()
+      guard CFGetTypeID(cfRef) == CFStringGetTypeID() else {
+        return .audioObjectID(kAudioObjectUnknown)
+      }
+      let uid = cfRef as! CFString
       if (CFStringCompare(uid, kDeviceUID as CFString, .init(rawValue: 0)) == CFComparisonResult.compareEqualTo) {
         return .audioObjectID(kObjectID_Device)
       } else {
@@ -89,7 +100,7 @@ class EQMPlugIn: EQMObject {
     }
   }
   
-  static func setPropertyData(client: EQMClient?, objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
+  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID? = nil, address: AudioObjectPropertyAddress, dataSize: UInt32, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus {
     switch address.mSelector {
     default: return kAudioHardwareUnknownPropertyError
     }

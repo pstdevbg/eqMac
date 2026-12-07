@@ -60,14 +60,16 @@ class EQMClients {
 
     if let bundleId = client.bundleId {
       let bundles = get(bundleId: bundleId)
-      return bundles[0]
+      return bundles.first
     }
 
     return nil
   }
 
   static var isAppClientPresent: Bool {
-    return Array(clients.values).contains { $0.bundleId == APP_BUNDLE_ID }
+    mutex.lock()
+    defer { mutex.unlock() }
+    return clients.values.contains { $0.bundleId == APP_BUNDLE_ID }
   }
 }
 

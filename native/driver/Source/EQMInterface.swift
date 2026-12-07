@@ -41,7 +41,7 @@ func EQM_QueryInterface (
 
 func EQM_AddRef (inDriver: UnsafeMutableRawPointer?) -> ULONG {
   // This call returns the resulting reference count after the increment.
-  guard EQMDriver.validateDriver(inDriver) else { return ULONG(kAudioHardwareBadObjectError) }
+  guard EQMDriver.validateDriver(inDriver) else { return 0 }
   // log("Invoked EQM_AddRef()")
   
   return EQMDriver.refCounter.wrappingIncrementThenLoad(ordering: .relaxed)
@@ -49,9 +49,23 @@ func EQM_AddRef (inDriver: UnsafeMutableRawPointer?) -> ULONG {
 
 func EQM_Release (inDriver: UnsafeMutableRawPointer?) -> ULONG {
   // This call returns the resulting reference count after the decrement.
-  guard EQMDriver.validateDriver(inDriver) else { return ULONG(kAudioHardwareBadObjectError) }
+  guard EQMDriver.validateDriver(inDriver) else { return 0 }
   // log("Invoked EQM_Release()")
-  return EQMDriver.refCounter.wrappingDecrementThenLoad(ordering: .relaxed)
+  while true {
+    let current = EQMDriver.refCounter.load(ordering: .relaxed)
+    if current == 0 {
+      return 0
+    }
+    let next = current - 1
+    let (exchanged, _) = EQMDriver.refCounter.compareExchange(
+      expected: current,
+      desired: next,
+      ordering: .acquiringAndReleasing
+    )
+    if exchanged {
+      return next
+    }
+  }
 }
 
 // MARK: - Basic Operations
@@ -67,9 +81,11 @@ func EQM_Initialize (inDriver: AudioServerPlugInDriverRef, inHost: AudioServerPl
   
   // log("Invoked EQM_Initialize()")
 
+  EQMDriver.mutex.lock()
   EQMDriver.host = inHost
-
-  EQMDriver.calculateHostTicksPerFrame()
+  let initialTicksPerFrame = EQMDriver.calculateHostTicksPerFrame(for: EQMDevice.sampleRateLocked)
+  EQMDevice.updateClock(hostTicksPerFrame: initialTicksPerFrame, incrementSeed: false)
+  EQMDriver.mutex.unlock()
 
   DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5)) {
     if (!EQMClients.isAppClientPresent) {
@@ -161,11 +177,12 @@ func EQM_PerformDeviceConfigurationChange (
 //  log("Invoked EQM_PerformDeviceConfigurationChange()")
   if !kEQMDeviceSupportedSampleRates.contains(where: { UInt64($0) == inChangeAction }) { return kAudioHardwareBadObjectError }
 
-  EQMDriver.mutex.lock()
-  
-  EQMDevice.sampleRate = Float64(inChangeAction)
-  EQMDriver.calculateHostTicksPerFrame()
+  let newSampleRate = Float64(inChangeAction)
+  let newTicksPerFrame = EQMDriver.calculateHostTicksPerFrame(for: newSampleRate)
 
+  EQMDriver.mutex.lock()
+  EQMDevice.sampleRateLocked = newSampleRate
+  EQMDevice.updateClock(hostTicksPerFrame: newTicksPerFrame, incrementSeed: true)
   EQMDriver.mutex.unlock()
 //  log("EQM_PerformDeviceConfigurationChange() - EQMDevice.sampleRate = \(EQMDevice.sampleRate) | hostTicksPerFrame = \(String(describing: EQMDriver.hostTicksPerFrame))")
 
@@ -293,9 +310,23 @@ func EQM_GetPropertyData (
 
    log("Invoking: \(EQMDriver.getEQMObjectClassName(from: inObjectID)).getPropertyData(\(propertyName(inAddress.pointee.mSelector))) - Size requested: \(inDataSize)")
   
+  let isInPlaceConversion = (
+    inObjectID == kObjectID_Volume_Output_Master && (
+      address.mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+      address.mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar
+    )
+  )
+  let propertyInputSize = isInPlaceConversion ? inDataSize : inQualifierDataSize
+  let propertyInputData: UnsafeRawPointer? = isInPlaceConversion ? UnsafeRawPointer(outData) : inQualifierData
+
   let data = ({ () -> EQMObjectProperty? in
     if let obj = EQMDriver.getEQMObject(from: inObjectID) {
-      return obj.getPropertyData(objectID: inObjectID, address: address, inData: inQualifierData)
+      return obj.getPropertyData(
+        objectID: inObjectID,
+        address: address,
+        inDataSize: propertyInputSize,
+        inData: propertyInputData
+      )
     } else {
       return nil
     }
@@ -332,6 +363,7 @@ func EQM_SetPropertyData (
       client: EQMClients.get(processId: inClientProcessID),
       objectID: inObjectID,
       address: address,
+      dataSize: inDataSize,
       data: inData,
       changedProperties: &changedProperties
     )
@@ -469,10 +501,8 @@ func EQM_DoIOOperation (
     return noErr
   }
 
-  let client = EQMClients.get(clientId: inClientID)
-
   let status = EQMDevice.doIO(
-    client: client,
+    client: nil,
     operationID: inOperationID,
     sample: sample,
     cycleInfo: inIOCycleInfo.pointee,

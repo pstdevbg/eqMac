@@ -10,12 +10,18 @@ import Foundation
 import CoreAudio.AudioServerPlugIn
 import Shared
 
-protocol EQMObject: class {
+struct EQMChannelLayout {
+  let tag: AudioChannelLayoutTag
+  let bitmap: AudioChannelBitmap
+  let descriptions: [AudioChannelDescription]
+}
+
+protocol EQMObject: AnyObject {
   static func hasProperty (objectID: AudioObjectID?, address: AudioObjectPropertyAddress) -> Bool
   static func isPropertySettable (objectID: AudioObjectID?, address: AudioObjectPropertyAddress) -> Bool
   static func getPropertyDataSize (objectID: AudioObjectID?, address: AudioObjectPropertyAddress) -> UInt32?
-  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inData: UnsafeRawPointer?) -> EQMObjectProperty?
-  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus
+  static func getPropertyData (objectID: AudioObjectID?, address: AudioObjectPropertyAddress, inDataSize: UInt32, inData: UnsafeRawPointer?) -> EQMObjectProperty?
+  static func setPropertyData (client: EQMClient?, objectID: AudioObjectID?, address: AudioObjectPropertyAddress, dataSize: UInt32, data: UnsafeRawPointer, changedProperties: inout [AudioObjectPropertyAddress]) -> OSStatus
 }
 
 enum EQMObjectProperty {
@@ -35,7 +41,7 @@ enum EQMObjectProperty {
 
   // Structs
   case streamDescription(AudioStreamBasicDescription)
-  case channelLayout(AudioChannelLayout)
+  case channelLayout(EQMChannelLayout)
   case valueRange(AudioValueRange)
 
   // Arrays
@@ -44,20 +50,24 @@ enum EQMObjectProperty {
   case streamDescriptionList(ContiguousArray<AudioStreamRangedDescription>)
   case valueRangeList(ContiguousArray<AudioValueRange>)
   case integerList(ContiguousArray<UInt32>)
-  
-  func write(to address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
+
+  func write (to address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
     switch self {
     case .null(_):
-      return self.write(element: NSNull(), address: address, size: size, requestedSize: requestedSize)
+      size.pointee = 0
+      return noErr
     case .bool(let data):
-      return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
+      return self.write(cfObject: data, address: address, size: size, requestedSize: requestedSize)
     case .string(let data):
-      return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
+      return self.write(cfObject: data, address: address, size: size, requestedSize: requestedSize)
+    case .url(let data):
+      return self.write(cfObject: data, address: address, size: size, requestedSize: requestedSize)
+    case .cfPropertyList(let data):
+      return self.write(cfObject: data, address: address, size: size, requestedSize: requestedSize)
+
     case .float32(let data):
       return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
     case .float64(let data):
-      return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
-    case .url(let data):
       return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
     case .integer(let data),
          .scope(let data),
@@ -65,16 +75,14 @@ enum EQMObjectProperty {
          .audioClassID(let data),
          .audioObjectID(let data):
       return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
-    case .cfPropertyList(let data):
-      return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
 
     case .streamDescription(let data):
       return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
     case .channelLayout(let data):
-      return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
+      return self.write(channelLayout: data, address: address, size: size, requestedSize: requestedSize)
     case .valueRange(let data):
       return self.write(element: data, address: address, size: size, requestedSize: requestedSize)
-      
+
     case .objectIDList(let data):
       return self.write(array: data, address: address, size: size, requestedSize: requestedSize)
     case .customPropertyInfoList(let data):
@@ -87,17 +95,28 @@ enum EQMObjectProperty {
       return self.write(array: data, address: address, size: size, requestedSize: requestedSize)
     }
   }
-  
-  private func write<T>(element: T, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
 
-    guard T.self != NSNull.self else {
-      size.pointee = 0
-      return noErr
+  private func write (cfObject: AnyObject, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
+    let outSize = Memory.sizeof(UnsafeMutableRawPointer.self)
+
+    guard requestedSize >= outSize else {
+      log("​🚫​ Requested Size: \(requestedSize) < Out Size: \(outSize) (\(type(of: cfObject)))")
+      return kAudioHardwareBadPropertySizeError
     }
+
+    size.pointee = outSize
+    // CoreAudio HAL takes ownership (+1) of returned CF objects and CFReleases them.
+    // Writing as a raw pointer avoids ARC attempting to release uninitialized memory in outData.
+    address.assumingMemoryBound(to: UnsafeMutableRawPointer.self).pointee = Unmanaged.passRetained(cfObject).toOpaque()
+
+    return noErr
+  }
+
+  private func write<T> (element: T, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
     let outSize = Memory.sizeof(T.self)
 
-    guard requestedSize == outSize else {
-      log("​🚫​ Requested Size: \(requestedSize) != Out Size: \(outSize) (\(T.self))")
+    guard requestedSize >= outSize else {
+      log("​🚫​ Requested Size: \(requestedSize) < Out Size: \(outSize) (\(T.self))")
       return kAudioHardwareBadPropertySizeError
     }
 
@@ -107,27 +126,64 @@ enum EQMObjectProperty {
     return noErr
   }
 
-  private func write<T: Any>(array arr: ContiguousArray<T>, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
-    var array = arr
-    let elementSize = Memory.sizeof(ContiguousArray<T>.Element.self)
+  private func write (channelLayout: EQMChannelLayout, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
+    let headerSize = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 12
+    let descStride = MemoryLayout<AudioChannelDescription>.stride
+    let outSize = UInt32(headerSize + channelLayout.descriptions.count * descStride)
 
+    guard requestedSize >= outSize else {
+      log("​🚫​ Requested Size: \(requestedSize) < Out Size: \(outSize) (AudioChannelLayout)")
+      return kAudioHardwareBadPropertySizeError
+    }
+
+    size.pointee = outSize
+
+    address.storeBytes(
+      of: channelLayout.tag,
+      toByteOffset: MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelLayoutTag) ?? 0,
+      as: AudioChannelLayoutTag.self
+    )
+    address.storeBytes(
+      of: channelLayout.bitmap,
+      toByteOffset: MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelBitmap) ?? 4,
+      as: AudioChannelBitmap.self
+    )
+    address.storeBytes(
+      of: UInt32(channelLayout.descriptions.count),
+      toByteOffset: MemoryLayout<AudioChannelLayout>.offset(of: \.mNumberChannelDescriptions) ?? 8,
+      as: UInt32.self
+    )
+
+    for (index, description) in channelLayout.descriptions.enumerated() {
+      address.storeBytes(
+        of: description,
+        toByteOffset: headerSize + index * descStride,
+        as: AudioChannelDescription.self
+      )
+    }
+
+    return noErr
+  }
+
+  private func write<T> (array arr: ContiguousArray<T>, address: UnsafeMutableRawPointer, size: UnsafeMutablePointer<UInt32>, requestedSize: UInt32) -> OSStatus {
+    let elementSize = Memory.sizeof(T.self)
     let requestedCount = Int(requestedSize / elementSize)
-    array = ContiguousArray(array[0..<requestedCount])
-        log("Data Count: \(arr.count) - Data Size: \(UInt32(arr.count) * elementSize) - Requested Size: \(requestedSize) - Resulting Count: \(array.count) - Resulting Size: \(UInt32(array.count) * elementSize)")
+    let count = min(requestedCount, arr.count)
+    let totalSize = UInt32(count) * elementSize
 
-    let totalSize = UInt32(array.count) * elementSize
-    
+    log("Data Count: \(arr.count) - Data Size: \(UInt32(arr.count) * elementSize) - Requested Size: \(requestedSize) - Resulting Count: \(count) - Resulting Size: \(totalSize)")
+
     // Write data size
     size.pointee = totalSize
-    
+
     // Write data
-    guard totalSize > 0 else {
+    guard count > 0 else {
       return noErr
     }
 
-    var currentAddress = address.assumingMemoryBound(to: ContiguousArray<T>.Element.self)
-    for element in array {
-      currentAddress.pointee = element
+    var currentAddress = address.assumingMemoryBound(to: T.self)
+    for index in 0 ..< count {
+      currentAddress.pointee = arr[index]
       currentAddress = currentAddress.advanced(by: 1)
     }
 

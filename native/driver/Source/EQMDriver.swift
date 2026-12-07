@@ -13,9 +13,7 @@ import Shared
 
 @objc class EQMDriver: NSObject {
   static var host: AudioServerPlugInHostRef?
-  static var hostTicksPerFrame: Float64?
   
-  static private var _interface: AudioServerPlugInDriverInterface?
   static private var _interfacePtr: UnsafeMutablePointer<AudioServerPlugInDriverInterface>?
   
   static var refCounter = ManagedAtomic<UInt32>(0)
@@ -42,11 +40,14 @@ import Shared
   }
   
   private static func createRef () -> AudioServerPlugInDriverRef {
-    if ref != nil {
-      return ref!
+    mutex.lock()
+    defer { mutex.unlock() }
+
+    if let existingRef = ref {
+      return existingRef
     }
-    
-    _interface = AudioServerPlugInDriverInterface(
+
+    let interface = AudioServerPlugInDriverInterface(
       _reserved: nil,
       QueryInterface: EQM_QueryInterface,
       AddRef: EQM_AddRef,
@@ -71,18 +72,22 @@ import Shared
       DoIOOperation: EQM_DoIOOperation,
       EndIOOperation: EQM_EndIOOperation
     )
-    
-    _interfacePtr = withUnsafeMutablePointer(to: &_interface!) { $0 }
-    ref = withUnsafeMutablePointer(to: &_interfacePtr) { $0 }
-    
-    return ref!
+
+    let interfacePtr = UnsafeMutablePointer<AudioServerPlugInDriverInterface>.allocate(capacity: 1)
+    interfacePtr.initialize(to: interface)
+    _interfacePtr = interfacePtr
+
+    let refPtr = UnsafeMutablePointer<UnsafeMutablePointer<AudioServerPlugInDriverInterface>?>.allocate(capacity: 1)
+    refPtr.initialize(to: interfacePtr)
+    ref = refPtr
+
+    return refPtr
   }
-  
-  static func validateDriver (_ driverPointer: UnsafeMutableRawPointer?, reference: AudioServerPlugInDriverRef = EQMDriver.ref!) -> Bool {
-    guard driverPointer != nil else { return false }
-    let driver = driverPointer!.assumingMemoryBound(to: (UnsafeMutablePointer<AudioServerPlugInDriverInterface>?).self)
-    let valid = reference == driver
-    return valid
+
+  static func validateDriver (_ driverPointer: UnsafeMutableRawPointer?, reference: AudioServerPlugInDriverRef? = EQMDriver.ref) -> Bool {
+    guard let driverPointer = driverPointer, let reference = reference else { return false }
+    let driver = driverPointer.assumingMemoryBound(to: (UnsafeMutablePointer<AudioServerPlugInDriverInterface>?).self)
+    return reference == driver
   }
 
   static func validateObject (_ objectID: AudioObjectID) -> Bool {
@@ -119,24 +124,30 @@ import Shared
     }
   }
   
-  static func calculateHostTicksPerFrame () {
+  static func calculateHostTicksPerFrame (for sampleRate: Float64) -> Float64 {
     // calculate the host ticks per frame
     var theTimeBaseInfo = mach_timebase_info()
     mach_timebase_info(&theTimeBaseInfo)
     var theHostClockFrequency = Float64(theTimeBaseInfo.denom) / Float64(theTimeBaseInfo.numer)
     theHostClockFrequency *= 1000000000.0
-    hostTicksPerFrame = theHostClockFrequency / EQMDevice.sampleRate
+    return theHostClockFrequency / sampleRate
   }
 
   static func propertiesUpdated (objectId: AudioObjectID, changedProperties: [AudioObjectPropertyAddress]) {
-    guard let host = host, changedProperties.count > 0 else {
+    guard let host = host, !changedProperties.isEmpty else {
       return
     }
-    _ = host.pointee.PropertiesChanged(
-      host,
-      objectId,
-      UInt32(changedProperties.count),
-      changedProperties
-    )
+    let properties = changedProperties
+    DispatchQueue.global(qos: .default).async {
+      properties.withUnsafeBufferPointer { buffer in
+        guard let baseAddress = buffer.baseAddress else { return }
+        _ = host.pointee.PropertiesChanged(
+          host,
+          objectId,
+          UInt32(buffer.count),
+          baseAddress
+        )
+      }
+    }
   }
 }
