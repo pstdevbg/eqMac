@@ -196,3 +196,41 @@ class Volume: StoreSubscriber {
     Application.store.unsubscribe(self)
   }
 }
+
+// MARK: - Bypass
+// While eqMac is disabled there's no audio pipeline and no Volume instance, so the
+// volume and balance controls act on the output device itself. When eqMac is enabled
+// again, startPassthrough reads the device's volume and balance back into the state.
+extension Volume {
+  static var bypassDevice: AudioDevice? {
+    guard let device = AudioDevice.defaultOutputDevice(), !device.isDriver else { return nil }
+    return device
+  }
+
+  static var bypassGain: Double? {
+    guard let volume = bypassDevice?.virtualMasterVolume(direction: .playback) else { return nil }
+    return Double(volume)
+  }
+
+  static var bypassBalance: Double? {
+    guard let balance = bypassDevice?.virtualMasterBalance(direction: .playback) else { return nil }
+    return Double(balance).remap(inMin: 0, inMax: 1, outMin: -1, outMax: 1)
+  }
+
+  static func setBypassGain (_ gain: Double) {
+    guard let device = bypassDevice, device.outputVolumeSupported else { return }
+    // Boost needs eqMac's mixer, so without it the device tops out at 100%
+    let volume = Float32(min(max(gain, 0), 1))
+    device.setVirtualMasterVolume(volume, direction: .playback)
+    if (volume == 0) {
+      device.mute = true
+    } else if (device.mute) {
+      device.mute = false
+    }
+  }
+
+  static func setBypassBalance (_ balance: Double) {
+    guard let device = bypassDevice, device.outputBalanceSupported else { return }
+    device.setVirtualMasterBalance(Float32(balance.remap(inMin: -1, inMax: 1, outMin: 0, outMax: 1)), direction: .playback)
+  }
+}

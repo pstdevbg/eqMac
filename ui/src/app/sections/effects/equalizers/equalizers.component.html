@@ -1,6 +1,6 @@
 <div fxLayout="row" class="toolbar w-100" [style.min-height.px]="toolbarHeight" fxLayoutAlign="space-between center" >
     <div fxFlex="20" fxLayoutGap="10px" fxLayout="row" fxLayoutAlign="start center">
-      <eqm-toggle [enabled]="app.enabled" [highlighted]="enabledToggleHighlighted" [(state)]="enabled" (stateChange)="setEnabled()"></eqm-toggle>
+      <eqm-toggle [highlighted]="enabledToggleHighlighted" [(state)]="enabled" (stateChange)="setEnabled()"></eqm-toggle>
       <eqm-icon [@FadeInOut] *ngIf="activeEqualizer && activeEqualizer.settings.length" (click)="openSettings()" eqmTooltip="Settings" eqmTooltipPositionSide="bottom" name="cog" color="#8E8E93" [size]="16"></eqm-icon>
     </div>
 
@@ -19,7 +19,7 @@
 <eqm-loading *ngIf="show && !loaded"></eqm-loading>
 
 <eqm-equalizer-presets *ngIf="show && loaded" (click)="clicked()"
-  [enabled]="enabled && app.enabled"
+  [enabled]="enabled"
   class="presets"
   [presets]="presets" [selectedPreset]="selectedPreset" 
   (presetSelected)="selectPreset($event)"
@@ -30,21 +30,21 @@
 ></eqm-equalizer-presets>
 
 <eqm-basic-equalizer *ngIf="show && loaded && type === 'Basic'" #basicEqualizer (click)="clicked()"
-  [enabled]="enabled && app.enabled" class="equalizer" 
+  [enabled]="enabled" class="equalizer" 
   (presetsChange)="presets = $event" (selectedPresetChange)="selectedPreset = $event" 
   [animationDuration]="animationDuration" [animationFps]="animationFps"
   [settingsDialog]="settingsDialog"
 ></eqm-basic-equalizer>
 
 <eqm-advanced-equalizer *ngIf="show && loaded && type === 'Advanced'" #advancedEqualizer (click)="clicked()"
-  [enabled]="enabled && app.enabled" class="equalizer"
+  [enabled]="enabled" class="equalizer"
   (presetsChange)="presets = $event" (selectedPresetChange)="selectedPreset = $event"
   [animationDuration]="animationDuration" [animationFps]="animationFps"
   [settingsDialog]="settingsDialog"
 ></eqm-advanced-equalizer>
 
 <eqm-parametric-equalizer *ngIf="show && loaded && type === 'Parametric'" #parametricEqualizer (click)="clicked()"
-  [enabled]="enabled && app.enabled" class="equalizer"
+  [enabled]="enabled" class="equalizer"
   (presetsChange)="presets = $event" (selectedPresetChange)="selectedPreset = $event"
   [animationDuration]="animationDuration" [animationFps]="animationFps"
   [settingsDialog]="settingsDialog"

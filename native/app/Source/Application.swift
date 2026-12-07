@@ -101,7 +101,12 @@ class Application {
       if (enabled) {
         setupAudio()
       } else {
-        stopSave {}
+        stopSave {
+          // The volume control now drives the output device directly, so show its volume
+          if let gain = Volume.bypassGain {
+            Volume.gainChanged.emit(gain)
+          }
+        }
       }
     }
     

@@ -68,6 +68,9 @@ The root `yarn.lock` is committed, although upstream git-ignores it, so that fre
 ### Behavior changes
 
 - **Feature guards disabled.** The volume, balance, equalizer and output sections are always shown. They can't be turned off in Settings (`ui/src/app/services/ui.service.ts`).
+- **Controls stay usable while eqMac is off.** Upstream greyed out volume, balance and the equalizers (toggle, type, presets, settings) whenever the header's bypass toggle was off. They now stay enabled:
+  - **Equalizers:** changes are saved to the state and presets as usual, and take effect when eqMac is turned back on. There's no audio pipeline while it's off, but none of the equalizer routes need one.
+  - **Volume and balance** act on the output device's own volume and balance while eqMac is off, because there's no `Volume` instance or mixer then (`Volume.setBypassGain`/`setBypassBalance`, `VolumeDataBus`). `GET /volume/gain` and `/volume/balance` read the device too, and turning eqMac off pushes the device's volume to the UI. Boost needs eqMac's mixer, so the device stops at 100% and the knob snaps back about a second later. When eqMac is turned on again, `startPassthrough` reads the device's volume and balance back, as it always did.
 - **The app always uses its bundled UI.** Release builds used to load the UI from `https://ui-v3.eqmac.app`, or from a cached remote copy, so local UI changes never appeared. The app now always unpacks `ui.zip` from its own bundle (`native/app/Source/UI/UI.swift`).
 - **Updates, crash reporting, analytics and feedback removed.** The only network access left is the AutoEq database, and only when you use it.
   - **Sparkle** (app updates): the pod, the `SUUpdaterDelegate` code, the update settings, the `/update` route, the feed URLs, the `SU*` keys in `Info.plist` and the "Sign Sparkle" build phase are all removed.

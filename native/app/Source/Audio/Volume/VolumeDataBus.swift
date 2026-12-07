@@ -23,6 +23,9 @@ class VolumeDataBus: DataBus {
     super.init(route: route, bridge: bridge)
     
     self.on(.GET, "/gain") { _, _ in
+      if !Application.enabled, let gain = Volume.bypassGain {
+        return [ "gain": gain ]
+      }
       return [ "gain": self.state.gain ]
     }
     
@@ -30,6 +33,11 @@ class VolumeDataBus: DataBus {
       let gain = data["gain"] as? Double
       if (gain == nil || gain!.isNaN || gain! < 0.0) {
         throw "Invalid 'gain' value, must be a positive number"
+      }
+      if !Application.enabled {
+        Volume.setBypassGain(gain!)
+        Application.dispatchAction(VolumeAction.setGain(gain!, false))
+        return "Volume Gain has been set"
       }
       let transition = data["transition"] as? Bool ?? false
       Application.ignoreNextVolumeEvent = true
@@ -53,6 +61,9 @@ class VolumeDataBus: DataBus {
     }
     
     self.on(.GET, "/balance") { _, _ in
+      if !Application.enabled, let balance = Volume.bypassBalance {
+        return [ "balance": balance ]
+      }
       return [ "balance": self.state.balance ]
     }
     
@@ -60,6 +71,11 @@ class VolumeDataBus: DataBus {
       let balance = data["balance"] as? Float64
       if (balance == nil || balance!.isNaN || balance! < -1 || balance! > 1.0) {
         throw "Invalid 'balance' value, must be a floating point number"
+      }
+      if !Application.enabled {
+        Volume.setBypassBalance(balance!)
+        Application.dispatchAction(VolumeAction.setBalance(balance!, false))
+        return "Volume Balance has been set"
       }
       let transition = data["transition"] as? Bool ?? false
       Application.ignoreNextVolumeEvent = true

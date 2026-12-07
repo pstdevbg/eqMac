@@ -10,7 +10,6 @@ import { OptionsDialogComponent } from '../../../components/options-dialog/optio
 import { EqualizerPreset } from './presets/equalizer-presets.component'
 import { UIService } from '../../../services/ui.service'
 import { EffectEnabledChangedEventCallback } from '../effect.service'
-import { ApplicationService } from '../../../services/app.service'
 import { UtilitiesService } from '../../../services/utilities.service'
 
 @Component({
@@ -76,7 +75,6 @@ export class EqualizersComponent implements OnInit, OnDestroy {
     public service: EqualizersService,
     public dialog: MatDialog,
     public ui: UIService,
-    public app: ApplicationService,
     private readonly changeRef: ChangeDetectorRef,
     private readonly utils: UtilitiesService,
     public colors: ColorsService
@@ -131,7 +129,6 @@ export class EqualizersComponent implements OnInit, OnDestroy {
   }
 
   async setType (type: EqualizerType) {
-    if (!this.app.enabled) return
     await this.service.setType(type)
     this.type = type
     await this.utils.delay(this.animationDuration)
@@ -156,7 +153,7 @@ export class EqualizersComponent implements OnInit, OnDestroy {
   }
 
   openSettings () {
-    if (!this.app.enabled || !this.enabled) {
+    if (!this.enabled) {
       return this.clicked()
     }
     this.settingsDialog = this.dialog.open(OptionsDialogComponent, {
