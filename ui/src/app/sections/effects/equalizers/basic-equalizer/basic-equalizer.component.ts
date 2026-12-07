@@ -1,5 +1,13 @@
-import { Component, OnInit, Input, Output, EventEmitter, ChangeDetectorRef, HostBinding, HostListener } from '@angular/core'
-import { BasicEqualizerService, BasicEqualizerPreset, BasicEqualizerBand, BasicEqualizerPresetGains } from './basic-equalizer.service'
+import { Component, OnInit, OnDestroy, Input, Output, EventEmitter, ChangeDetectorRef, HostBinding } from '@angular/core'
+import { Subscription } from 'rxjs'
+import {
+  BasicEqualizerService,
+  BasicEqualizerPreset,
+  BasicEqualizerBand,
+  BasicEqualizerPresetGains,
+  BasicEqualizerPresetsChangedEventCallback,
+  BasicEqualizerSelectedPresetChangedEventCallback
+} from './basic-equalizer.service'
 import { EqualizerComponent } from '../equalizer.component'
 import { KnobValueChangedEvent } from '@eqmac/components'
 import { TransitionService } from '../../../../services/transitions.service'
@@ -11,10 +19,10 @@ import { UIService } from '../../../../services/ui.service'
   templateUrl: './basic-equalizer.component.html',
   styleUrls: [ './basic-equalizer.component.scss' ]
 })
-export class BasicEqualizerComponent extends EqualizerComponent implements OnInit {
+export class BasicEqualizerComponent extends EqualizerComponent implements OnInit, OnDestroy {
   @Input() enabled = true
 
-  @HostListener('style.height.px') get height () {
+  @HostBinding('style.height.px') get height () {
     return this.replaceKnobsWithSliders ? 180 : 164
   }
 
@@ -63,22 +71,53 @@ export class BasicEqualizerComponent extends EqualizerComponent implements OnIni
     super()
   }
 
+  private destroyed = false
+  private cancelTransitions: Array<() => void> = []
+  private onPresetsChangedEventCallback?: BasicEqualizerPresetsChangedEventCallback
+  private onSelectedPresetChangedEventCallback?: BasicEqualizerSelectedPresetChangedEventCallback
+  private uiSettingsSubscription?: Subscription
+
   async ngOnInit () {
     await this.sync()
-    this.setupEvents()
+    if (!this.destroyed) {
+      this.setupEvents()
+    }
   }
 
   protected setupEvents () {
-    this.service.onPresetsChanged(presets => {
+    this.onPresetsChangedEventCallback = presets => {
       this.presets = presets
-    })
-    this.service.onSelectedPresetChanged(preset => {
+    }
+    this.service.onPresetsChanged(this.onPresetsChangedEventCallback)
+
+    this.onSelectedPresetChangedEventCallback = preset => {
       this.selectedPreset = preset
       this.setSelectedPresetsGains()
-    })
-    this.ui.settingsChanged.subscribe(uiSettings => {
+    }
+    this.service.onSelectedPresetChanged(this.onSelectedPresetChangedEventCallback)
+
+    this.uiSettingsSubscription = this.ui.settingsChanged.subscribe(uiSettings => {
       this.replaceKnobsWithSliders = uiSettings.replaceKnobsWithSliders
     })
+  }
+
+  private cancelInFlightTransitions () {
+    for (const cancel of this.cancelTransitions) {
+      cancel()
+    }
+    this.cancelTransitions = []
+  }
+
+  ngOnDestroy () {
+    this.destroyed = true
+    this.cancelInFlightTransitions()
+    if (this.onPresetsChangedEventCallback) {
+      this.service.offPresetsChanged(this.onPresetsChangedEventCallback)
+    }
+    if (this.onSelectedPresetChangedEventCallback) {
+      this.service.offSelectedPresetChanged(this.onSelectedPresetChangedEventCallback)
+    }
+    this.uiSettingsSubscription?.unsubscribe()
   }
 
   async sync () {
@@ -111,22 +150,33 @@ export class BasicEqualizerComponent extends EqualizerComponent implements OnIni
 
   stickSlidersToMiddle = true
   setSelectedPresetsGains () {
-    // TODO: Refactor this bollocks
+    if (!this.selectedPreset) return
+    this.cancelInFlightTransitions()
     this.peakLimiter = this.selectedPreset.peakLimiter || false
 
+    let pendingTransitions = 0
     for (const [ type, gain ] of Object.entries(this.selectedPreset.gains)) {
       const currentGain = this.gains[type] as number
       if (currentGain !== gain) {
+        pendingTransitions++
         this.stickSlidersToMiddle = false
-        this.change.detectChanges()
-        this.transition.perform(currentGain, gain, value => {
+        if (!this.destroyed) this.change.detectChanges()
+        const cancel = this.transition.perform(currentGain, gain, value => {
+          if (this.destroyed) return
           this.gains[type] = value
           if (value === gain) {
-            this.stickSlidersToMiddle = true
+            pendingTransitions--
+            if (pendingTransitions <= 0) {
+              this.stickSlidersToMiddle = true
+            }
           }
-          this.change.detectChanges()
+          if (!this.destroyed) this.change.detectChanges()
         })
+        this.cancelTransitions.push(cancel)
       }
+    }
+    if (pendingTransitions === 0) {
+      this.stickSlidersToMiddle = true
     }
   }
 
@@ -173,7 +223,7 @@ export class BasicEqualizerComponent extends EqualizerComponent implements OnIni
     if (!event.transition) {
       this.setSelectedPresetsGains()
     }
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
     await this.service.updatePreset(manualPreset, {
       select: true,
       transition: event.transition

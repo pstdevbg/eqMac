@@ -23,7 +23,29 @@ export interface AdditionalPresetOption {
   styleUrls: [ './equalizer-presets.component.scss' ]
 })
 export class EqualizerPresetsComponent implements OnInit {
-  @Input() presets: EqualizerPreset[]
+  private static readonly EMPTY_PRESETS: EqualizerPreset[] = []
+  private _presets: EqualizerPreset[]
+  private _orderedPresets: EqualizerPreset[] = EqualizerPresetsComponent.EMPTY_PRESETS
+
+  @Input()
+  get presets () {
+    return this._presets
+  }
+
+  set presets (value: EqualizerPreset[]) {
+    this._presets = value
+    if (!value?.length) {
+      this._orderedPresets = EqualizerPresetsComponent.EMPTY_PRESETS
+      return
+    }
+    this._orderedPresets = [ ...value ].sort((a, b) => {
+      if (Boolean(a.isDefault) !== Boolean(b.isDefault)) {
+        return a.isDefault ? 1 : -1
+      }
+      return a.name.localeCompare(b.name)
+    })
+  }
+
   @Input() enabled = true
   @Input() selectedPreset: EqualizerPreset
   @Output() presetSelected = new EventEmitter<EqualizerPreset>()
@@ -100,6 +122,6 @@ export class EqualizerPresetsComponent implements OnInit {
   }
 
   get orderedPresets () {
-    return this.presets.sort((a, b) => a.isDefault ? 1 : a.name.localeCompare(b.name))
+    return this._orderedPresets
   }
 }

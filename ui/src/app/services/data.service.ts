@@ -28,7 +28,7 @@ export class DataService {
     try {
       resp = await Bridge.call(...args)
     } catch (err) {
-      this.toast.show({
+      this.toast?.show({
         message: err,
         type: 'warning'
       })

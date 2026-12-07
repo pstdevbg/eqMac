@@ -1,10 +1,12 @@
 import {
   Component,
   OnInit,
+  OnDestroy,
   ViewChild,
   AfterContentInit,
   HostListener
 } from '@angular/core'
+import { Subscription } from 'rxjs'
 import { UtilitiesService } from './services/utilities.service'
 import { UIService } from './services/ui.service'
 import { FadeInOutAnimation, FromTopAnimation } from '@eqmac/components'
@@ -27,7 +29,7 @@ import { OutputsComponent } from './sections/outputs/outputs.component'
   animations: [ FadeInOutAnimation, FromTopAnimation ]
 })
 
-export class AppComponent implements OnInit, AfterContentInit {
+export class AppComponent implements OnInit, AfterContentInit, OnDestroy {
   @ViewChild('container', { static: true }) container
   @ViewChild('header', { static: true }) header: HeaderComponent
   @ViewChild('volumeBoosterBalance', { static: false }) volumeBoosterBalance: VolumeBoosterBalanceComponent
@@ -46,17 +48,23 @@ export class AppComponent implements OnInit, AfterContentInit {
   private containerWidth = 400
   private containerHeight = 400
   get containerStyle () {
-    const style: any = {}
-
-    style.width = `${this.containerWidth / this.ui.scale}px`
-    style.height = `${this.containerHeight / this.ui.scale}px`
-    style.transform = `scale(${this.ui.scale})`
-
-    const cdkOverlays = document.getElementsByClassName('cdk-overlay-pane')
-    for (let i = 0; i < cdkOverlays.length; i++) {
-      cdkOverlays[i].setAttribute('style', `transform: scale(${this.ui.scale.toFixed(2)}); width: ${Math.round(90 / this.ui.scale)}vw`)
+    return {
+      width: `${this.containerWidth / this.ui.scale}px`,
+      height: `${this.containerHeight / this.ui.scale}px`,
+      transform: `scale(${this.ui.scale})`
     }
-    return style
+  }
+
+  private applyOverlayScale () {
+    const scale = this.ui.scale
+    const width = `${Math.round(90 / scale)}vw`
+    const cdkOverlays = document.querySelectorAll<HTMLElement>('.cdk-overlay-pane')
+    for (let i = 0; i < cdkOverlays.length; i++) {
+      const overlay = cdkOverlays[i]
+      overlay.style.transform = `scale(${scale.toFixed(2)})`
+      overlay.style.width = width
+      overlay.style.maxWidth = 'none'
+    }
   }
 
   constructor (
@@ -79,14 +87,14 @@ export class AppComponent implements OnInit, AfterContentInit {
       equalizersFeatureEnabled,
       outputFeatureEnabled
     } = this.ui.settings
-    let minHeight = this.header.height + divider +
-      ((volumeFeatureEnabled || balanceFeatureEnabled) ? (this.volumeBoosterBalance.height + divider) : 0) +
-      (equalizersFeatureEnabled ? (this.equalizers.height + divider) : 0) +
-      (outputFeatureEnabled ? this.outputs.height : 0)
+    let minHeight = (this.header?.height ?? 0) + divider +
+      ((volumeFeatureEnabled || balanceFeatureEnabled) ? ((this.volumeBoosterBalance?.height ?? 0) + divider) : 0) +
+      (equalizersFeatureEnabled ? ((this.equalizers?.height ?? 0) + divider) : 0) +
+      (outputFeatureEnabled ? (this.outputs?.height ?? 0) : 0)
 
     const dropdownSection = document.getElementById('dropdown-section')
     if (dropdownSection) {
-      const dropdownHeight = dropdownSection.offsetHeight + this.header.height + divider
+      const dropdownHeight = dropdownSection.offsetHeight + (this.header?.height ?? 0) + divider
       if (dropdownHeight > minHeight) {
         minHeight = dropdownHeight
       }
@@ -119,14 +127,14 @@ export class AppComponent implements OnInit, AfterContentInit {
       equalizersFeatureEnabled,
       outputFeatureEnabled
     } = this.ui.settings
-    let maxHeight = this.header.height + divider +
-      ((volumeFeatureEnabled || balanceFeatureEnabled) ? (this.volumeBoosterBalance.height + divider) : 0) +
-      (equalizersFeatureEnabled ? (this.equalizers.maxHeight + divider) : 0) +
-      (outputFeatureEnabled ? this.outputs.height : 0)
+    let maxHeight = (this.header?.height ?? 0) + divider +
+      ((volumeFeatureEnabled || balanceFeatureEnabled) ? ((this.volumeBoosterBalance?.height ?? 0) + divider) : 0) +
+      (equalizersFeatureEnabled ? ((this.equalizers?.maxHeight ?? 0) + divider) : 0) +
+      (outputFeatureEnabled ? (this.outputs?.height ?? 0) : 0)
 
     const dropdownSection = document.getElementById('dropdown-section')
     if (dropdownSection) {
-      const dropdownHeight = dropdownSection.offsetHeight + this.header.height + divider
+      const dropdownHeight = dropdownSection.offsetHeight + (this.header?.height ?? 0) + divider
       if (dropdownHeight > maxHeight) {
         maxHeight = dropdownHeight
       }
@@ -154,31 +162,56 @@ export class AppComponent implements OnInit, AfterContentInit {
     ])
   }
 
+  private dimensionsSyncInterval?: ReturnType<typeof setInterval>
+  private readonly subscriptions: Subscription[] = []
+
   async startDimensionsSync () {
     this.handleWindowResize()
     // Resize for dialogs right away instead of waiting for the next interval tick
     const syncAfterRender = () => setTimeout(() => this.syncMinHeight(), 50)
-    this.dialog.afterOpened.subscribe(syncAfterRender)
-    this.dialog.afterAllClosed.subscribe(syncAfterRender)
-    setInterval(() => {
+    this.subscriptions.push(
+      this.dialog.afterOpened.subscribe(() => {
+        this.applyOverlayScale()
+        syncAfterRender()
+      }),
+      this.dialog.afterAllClosed.subscribe(syncAfterRender),
+      this.ui.uiScaleChanged.subscribe(() => this.applyOverlayScale())
+    )
+    this.dimensionsSyncInterval = setInterval(() => {
       this.syncMinHeight()
       this.syncMaxHeight()
     }, 1000)
   }
 
+  ngOnDestroy () {
+    if (this.dimensionsSyncInterval) {
+      clearInterval(this.dimensionsSyncInterval)
+      this.dimensionsSyncInterval = undefined
+    }
+    if (this.windowResizeHandlerTimer) {
+      clearTimeout(this.windowResizeHandlerTimer)
+      this.windowResizeHandlerTimer = undefined
+    }
+    for (const subscription of this.subscriptions) {
+      subscription.unsubscribe()
+    }
+    this.subscriptions.length = 0
+  }
+
   private previousMinHeight: number
   async syncMinHeight () {
-    if (!this.previousMinHeight) {
-      this.previousMinHeight = this.minHeight
-      await this.ui.setMinHeight({ minHeight: this.minHeight })
+    const minHeight = this.minHeight
+    if (this.previousMinHeight === undefined) {
+      this.previousMinHeight = minHeight
+      await this.ui.setMinHeight({ minHeight })
       return
     }
 
-    const diff = this.minHeight - this.previousMinHeight
-    this.previousMinHeight = this.minHeight
+    const diff = minHeight - this.previousMinHeight
+    this.previousMinHeight = minHeight
     if (diff !== 0) {
       this.ui.onMinHeightChanged.emit()
-      await this.ui.setMinHeight({ minHeight: this.minHeight })
+      await this.ui.setMinHeight({ minHeight })
     }
 
     if (diff < 0) {
@@ -188,17 +221,17 @@ export class AppComponent implements OnInit, AfterContentInit {
 
   private previousMaxHeight: number
   async syncMaxHeight () {
-    if (!this.previousMaxHeight) {
-      this.previousMaxHeight = this.maxHeight
-      await this.ui.setMaxHeight({ maxHeight: this.maxHeight })
+    const maxHeight = this.maxHeight
+    if (this.previousMaxHeight === undefined) {
+      this.previousMaxHeight = maxHeight
+      await this.ui.setMaxHeight({ maxHeight })
       return
     }
 
-    const diff = this.maxHeight - this.previousMaxHeight
-    this.previousMaxHeight = this.maxHeight
-    await this.ui.setMaxHeight({ maxHeight: this.maxHeight })
-    if (diff > 0) {
-      // this.ui.changeHeight({ diff })
+    const diff = maxHeight - this.previousMaxHeight
+    this.previousMaxHeight = maxHeight
+    if (diff !== 0) {
+      await this.ui.setMaxHeight({ maxHeight })
     }
   }
 

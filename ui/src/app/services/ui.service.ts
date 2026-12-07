@@ -1,5 +1,6 @@
 import { EventEmitter, Injectable } from '@angular/core'
 import { DataService } from './data.service'
+import { ToastService } from './toast.service'
 import { Subject } from 'rxjs'
 import packageJson from '../../../package.json'
 import { KnobControlStyle } from '../../../../modules/components/src'
@@ -51,8 +52,8 @@ export class UIService extends DataService {
     }
   }
 
-  constructor () {
-    super()
+  constructor (public toast: ToastService) {
+    super(toast)
     this.sync()
   }
 

@@ -1,12 +1,8 @@
-import { ChangeDetectorRef, Component, OnInit } from '@angular/core'
+import { ChangeDetectorRef, Component, OnInit, OnDestroy } from '@angular/core'
 import { CheckboxOption, ButtonOption, Options, SelectOption, DividerOption, FlatSliderOption, LabelOption, ValueScreenOption } from 'src/app/components/options/options.component'
 import { SettingsService, IconMode } from './settings.service'
 import { ApplicationService } from '../../services/app.service'
-import { MatDialog } from '@angular/material/dialog'
-import { ConfirmDialogComponent } from '../../components/confirm-dialog/confirm-dialog.component'
 import { StatusItemIconType, UIService } from '../../services/ui.service'
-import { SemanticVersion } from '../../services/semantic-version.service'
-import { OptionsDialogComponent } from '../../components/options-dialog/options-dialog.component'
 import { KnobControlStyle } from '../../../../../modules/components/src'
 
 @Component({
@@ -14,7 +10,7 @@ import { KnobControlStyle } from '../../../../../modules/components/src'
   templateUrl: './settings.component.html',
   styleUrls: [ './settings.component.scss' ]
 })
-export class SettingsComponent implements OnInit {
+export class SettingsComponent implements OnInit, OnDestroy {
   launchOnStartupOption: CheckboxOption = {
     type: 'checkbox',
     label: 'Launch on login',
@@ -120,6 +116,7 @@ export class SettingsComponent implements OnInit {
   }
 
   uiScaleSliderDebounceTimer: number
+  private pendingUIScale?: number
   uiScaleSlider: FlatSliderOption = {
     type: 'flat-slider',
     value: 1,
@@ -137,8 +134,14 @@ export class SettingsComponent implements OnInit {
       if (this.uiScaleSliderDebounceTimer) {
         clearTimeout(this.uiScaleSliderDebounceTimer)
       }
+      this.pendingUIScale = event.value
       this.uiScaleSliderDebounceTimer = setTimeout(() => {
-        this.ui.setScale(event.value)
+        const scale = this.pendingUIScale
+        this.pendingUIScale = undefined
+        this.uiScaleSliderDebounceTimer = undefined
+        if (scale !== undefined) {
+          this.ui.setScale(scale)
+        }
       }, 1000) as any
     },
     style: {
@@ -149,64 +152,6 @@ export class SettingsComponent implements OnInit {
   uiScaleScreen: ValueScreenOption = {
     type: 'value-screen',
     value: '100%'
-  }
-
-  hideShowFeaturesOption: ButtonOption = {
-    type: 'button',
-    label: 'Show/Hide Features',
-    action: async () => {
-      const uiSettings = await this.ui.getSettings()
-      const volume: CheckboxOption = {
-        type: 'checkbox',
-        label: 'Volume',
-        value: uiSettings.volumeFeatureEnabled ?? true,
-        toggled: volumeFeatureEnabled => {
-          this.ui.setSettings({ volumeFeatureEnabled })
-        }
-      }
-
-      const balance: CheckboxOption = {
-        type: 'checkbox',
-        label: 'Balance',
-        value: uiSettings.balanceFeatureEnabled ?? true,
-        toggled: balanceFeatureEnabled => {
-          this.ui.setSettings({ balanceFeatureEnabled })
-        }
-      }
-
-      const equalizers: CheckboxOption = {
-        type: 'checkbox',
-        label: 'Equalizers',
-        value: uiSettings.equalizersFeatureEnabled ?? true,
-        toggled: equalizersFeatureEnabled => {
-          this.ui.setSettings({ equalizersFeatureEnabled })
-        }
-      }
-
-      const output: CheckboxOption = {
-        type: 'checkbox',
-        label: 'Output',
-        value: uiSettings.outputFeatureEnabled ?? true,
-        toggled: outputFeatureEnabled => {
-          this.ui.setSettings({ outputFeatureEnabled })
-        }
-      }
-      const options: Options = [
-        [ volume, balance ],
-        [ this.divider ],
-        [ equalizers ],
-        [ this.divider ],
-        [ output ]
-      ]
-
-      await this.dialog.open(OptionsDialogComponent, {
-        hasBackdrop: true,
-        disableClose: false,
-        data: {
-          options
-        }
-      })
-    }
   }
 
   private readonly divider: DividerOption = { type: 'divider', orientation: 'horizontal' }
@@ -222,7 +167,6 @@ export class SettingsComponent implements OnInit {
       this.replaceKnobsWithSlidersOption,
       this.knobControlStyleOption
     ],
-    [ this.hideShowFeaturesOption ],
 
     [ this.divider ],
     // Misc
@@ -232,7 +176,6 @@ export class SettingsComponent implements OnInit {
   constructor (
     public settingsService: SettingsService,
     public app: ApplicationService,
-    public dialog: MatDialog,
     public ui: UIService,
     private readonly changeRef: ChangeDetectorRef
   ) {
@@ -240,6 +183,18 @@ export class SettingsComponent implements OnInit {
 
   ngOnInit () {
     this.sync()
+  }
+
+  ngOnDestroy () {
+    if (this.uiScaleSliderDebounceTimer) {
+      clearTimeout(this.uiScaleSliderDebounceTimer)
+      this.uiScaleSliderDebounceTimer = undefined
+    }
+    if (this.pendingUIScale !== undefined) {
+      const scale = this.pendingUIScale
+      this.pendingUIScale = undefined
+      this.ui.setScale(scale)
+    }
   }
 
   async sync () {

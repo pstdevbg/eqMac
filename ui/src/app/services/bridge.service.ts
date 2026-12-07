@@ -37,11 +37,13 @@ export class Bridge {
     [event: string]: EventHandler[]
   } = {}
 
+  private static readonly registeredEvents = new Set<string>()
+
   public static get bridge () {
     if (Bridge.loadPromise) {
       return Bridge.loadPromise
     }
-    Bridge.loadPromise = new Promise(async (resolve, reject) => {
+    Bridge.loadPromise = new Promise((resolve, reject) => {
       const bridgeKey = 'WebViewJavascriptBridge'
       if (window[bridgeKey]) {
         return resolve(window[bridgeKey])
@@ -68,30 +70,38 @@ export class Bridge {
   }
 
   static async call (handler: string, data?: JSONData): Promise<any> {
-    return new Promise(async (resolve, reject) => {
-      const bridge = await this.bridge
-      if (!Bridge.didSpeedUp) {
-        Bridge.didSpeedUp = true
-        bridge.disableJavscriptAlertBoxSafetyTimeout()
-      }
+    const bridge = await this.bridge
+    if (!Bridge.didSpeedUp) {
+      Bridge.didSpeedUp = true
+      bridge.disableJavscriptAlertBoxSafetyTimeout()
+    }
+    return new Promise((resolve, reject) => {
       bridge.callHandler(handler, data, res => {
-        const err = res.error
-        return err ? reject(new Error(err)) : resolve(res.data)
+        if (res?.error) {
+          return reject(new Error(res.error))
+        }
+        return resolve(res?.data)
       })
     })
   }
 
   static async on (event: string, handler: EventHandler) {
-    const bridge = await this.bridge
-    let shouldRegister = false
     if (!(event in Bridge.handlers)) {
       Bridge.handlers[event] = []
-      shouldRegister = true
     }
 
     Bridge.handlers[event].push(handler)
 
-    if (shouldRegister) {
+    if (!Bridge.registeredEvents.has(event)) {
+      Bridge.registeredEvents.add(event)
+      let bridge: JSBridge
+      try {
+        bridge = await this.bridge
+      } catch (err) {
+        Bridge.registeredEvents.delete(event)
+        throw err
+      }
+
       bridge.registerHandler(event, async (data, cb) => {
         const handleError = (err: string | Error) => {
           console.error(err)
@@ -99,9 +109,10 @@ export class Bridge {
           cb({ error: err.toString() })
         }
 
-        for (const handler of Bridge.handlers[event]) {
+        const handlers = [ ...(Bridge.handlers[event] || []) ]
+        for (const registeredHandler of handlers) {
           try {
-            await handler(data, {
+            await registeredHandler(data, {
               send: (data) => cb({ data }),
               error: (err) => handleError(err)
             })
@@ -114,6 +125,7 @@ export class Bridge {
   }
 
   static async off (event: string, handler: EventHandler) {
+    if (!handler) return
     if (!Bridge.handlers[event]?.length) {
       console.error(`Trying to unsubscribe from event: "${event}" when there are no handlers registered`)
       return

@@ -1,4 +1,4 @@
-import { Component, HostBinding, OnInit } from '@angular/core'
+import { Component, HostBinding, OnInit, OnDestroy } from '@angular/core'
 import { ColorsService } from '@eqmac/components'
 import { ApplicationService } from '../../services/app.service'
 import { OutputsService, Output } from './outputs.service'
@@ -8,9 +8,13 @@ import { OutputsService, Output } from './outputs.service'
   templateUrl: './outputs.component.html',
   styleUrls: [ './outputs.component.scss' ]
 })
-export class OutputsComponent implements OnInit {
+export class OutputsComponent implements OnInit, OnDestroy {
   outputs: Output[]
   selected: Output
+
+  private destroyed = false
+  private eventsSetup = false
+  private readonly boundSync = () => { this.sync() }
 
   @HostBinding('style.height.px') height = 52
 
@@ -22,7 +26,9 @@ export class OutputsComponent implements OnInit {
 
   async ngOnInit () {
     await this.sync()
-    this.setupEventListeners()
+    if (!this.destroyed) {
+      this.setupEventListeners()
+    }
   }
 
   async sync () {
@@ -60,12 +66,20 @@ export class OutputsComponent implements OnInit {
   }
 
   setupEventListeners () {
-    this.service.onSelectedChanged(this.sync.bind(this))
-    this.service.onDevicesChanged(this.sync.bind(this))
+    this.eventsSetup = true
+    this.service.onSelectedChanged(this.boundSync)
+    this.service.onDevicesChanged(this.boundSync)
   }
 
   destroyEvents () {
-    this.service.offSelectedChanged(this.sync)
-    this.service.offDevicesChanged(this.sync)
+    if (!this.eventsSetup) return
+    this.eventsSetup = false
+    this.service.offSelectedChanged(this.boundSync)
+    this.service.offDevicesChanged(this.boundSync)
+  }
+
+  ngOnDestroy () {
+    this.destroyed = true
+    this.destroyEvents()
   }
 }

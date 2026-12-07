@@ -17,7 +17,7 @@ export const SystemSounds = [
   'Basso',
   'Blow',
   'Bottle',
-  'From',
+  'Frog',
   'Funk',
   'Glass',
   'Hero',
@@ -44,7 +44,7 @@ export class ApplicationService extends DataService {
     public CONST: ConstantsService,
     public ui: UIService
   ) {
-    super()
+    super(toast)
     this.on('/error', ({ error }) => {
       this.toast.show({
         message: error,

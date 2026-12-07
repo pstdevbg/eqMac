@@ -6,8 +6,7 @@ import {
   Output,
   ChangeDetectorRef,
   OnDestroy,
-  HostBinding,
-  Host
+  HostBinding
 } from '@angular/core'
 import { AdvancedEqualizerService, AdvancedEqualizerPreset, AdvancedEqualizerPresetsChangedEventCallback, AdvancedEqualizerSelectedPresetChangedEventCallback } from 'src/app/sections/effects/equalizers/advanced-equalizer/advanced-equalizer.service'
 import { EqualizerComponent } from '../equalizer.component'
@@ -87,35 +86,66 @@ export class AdvancedEqualizerComponent extends EqualizerComponent implements On
   bands = [ ...Array(10) ].map(() => 0)
   global = 0
 
+  private destroyed = false
+  private cancelTransitions: Array<() => void> = []
+
+  private cancelInFlightTransitions () {
+    for (const cancel of this.cancelTransitions) {
+      cancel()
+    }
+    this.cancelTransitions = []
+  }
+
   stickSlidersToMiddle = true
   setSelectedPresetsGains () {
-    // TODO: Refactor this bollocks
+    if (!this.selectedPreset) return
+    this.cancelInFlightTransitions()
+    let pendingTransitions = 0
+
     // Global
     const currentGlobalGain = this.global
-    if (this.global !== this.selectedPreset.gains.global) {
+    const targetGlobalGain = this.selectedPreset.gains.global
+    if (currentGlobalGain !== targetGlobalGain) {
+      pendingTransitions++
       this.stickSlidersToMiddle = false
-      this.change.detectChanges()
-      this.transition.perform(currentGlobalGain, this.selectedPreset.gains.global, value => {
+      if (!this.destroyed) this.change.detectChanges()
+      const cancel = this.transition.perform(currentGlobalGain, targetGlobalGain, value => {
+        if (this.destroyed) return
         this.global = value
-        if (value === this.selectedPreset.gains.global) {
-          this.stickSlidersToMiddle = true
+        if (value === targetGlobalGain) {
+          pendingTransitions--
+          if (pendingTransitions <= 0) {
+            this.stickSlidersToMiddle = true
+          }
         }
-        this.change.detectChanges()
+        if (!this.destroyed) this.change.detectChanges()
       })
+      this.cancelTransitions.push(cancel)
     }
+
     for (const [ i, gain ] of this.selectedPreset.gains.bands.entries()) {
       const currentGain = this.bands[i]
       if (currentGain !== gain) {
+        pendingTransitions++
         this.stickSlidersToMiddle = false
-        this.change.detectChanges()
-        this.transition.perform(currentGain, gain, value => {
+        if (!this.destroyed) this.change.detectChanges()
+        const cancel = this.transition.perform(currentGain, gain, value => {
+          if (this.destroyed) return
           this.bands[i] = value
           if (value === gain) {
-            this.stickSlidersToMiddle = true
+            pendingTransitions--
+            if (pendingTransitions <= 0) {
+              this.stickSlidersToMiddle = true
+            }
           }
-          this.change.detectChanges()
+          if (!this.destroyed) this.change.detectChanges()
         })
+        this.cancelTransitions.push(cancel)
       }
+    }
+
+    if (pendingTransitions === 0) {
+      this.stickSlidersToMiddle = true
     }
   }
 
@@ -133,7 +163,9 @@ export class AdvancedEqualizerComponent extends EqualizerComponent implements On
 
   async ngOnInit () {
     await this.sync()
-    this.setupEvents()
+    if (!this.destroyed) {
+      this.setupEvents()
+    }
   }
 
   async sync () {
@@ -201,8 +233,12 @@ export class AdvancedEqualizerComponent extends EqualizerComponent implements On
   }
 
   private destroyEvents () {
-    this.service.offPresetsChanged(this.onPresetsChangedEventCallback)
-    this.service.offSelectedPresetChanged(this.onSelectedPresetChangedEventCallback)
+    if (this.onPresetsChangedEventCallback) {
+      this.service.offPresetsChanged(this.onPresetsChangedEventCallback)
+    }
+    if (this.onSelectedPresetChangedEventCallback) {
+      this.service.offSelectedPresetChanged(this.onSelectedPresetChangedEventCallback)
+    }
   }
 
   async selectPreset (preset: AdvancedEqualizerPreset) {
@@ -239,7 +275,7 @@ export class AdvancedEqualizerComponent extends EqualizerComponent implements On
       this.setSelectedPresetsGains()
     }
 
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
     this.service.updatePreset(manualPreset, {
       select: true,
       transition: event.transition
@@ -286,6 +322,8 @@ export class AdvancedEqualizerComponent extends EqualizerComponent implements On
   }
 
   ngOnDestroy () {
+    this.destroyed = true
+    this.cancelInFlightTransitions()
     this.destroyEvents()
   }
 }

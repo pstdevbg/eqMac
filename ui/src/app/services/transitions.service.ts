@@ -33,15 +33,30 @@ export class TransitionService extends DataService {
     return settings
   }
 
-  perform (from: number, to: number, cb: (value: number) => any) {
+  perform (from: number, to: number, cb: (value: number) => any): () => void {
+    const frameCount = Math.max(1, Math.round(this.FRAME_COUNT))
     const distance = to - from
-    const step = distance / this.FRAME_COUNT
-    const frames = [ ...Array(this.FRAME_COUNT) ].map((_, i) => i + 1)
-    for (const frame of frames) {
+    const step = distance / frameCount
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+    let cancelled = false
+
+    for (let frame = 1; frame <= frameCount; frame++) {
       const delay = Math.round(this.FRAME_DURATION * frame)
-      setTimeout(() => {
-        cb(from + step * frame)
+      const value = frame === frameCount ? to : from + step * frame
+      const timer = setTimeout(() => {
+        if (!cancelled) {
+          cb(value)
+        }
       }, delay)
+      timers.push(timer)
+    }
+
+    return () => {
+      cancelled = true
+      for (const timer of timers) {
+        clearTimeout(timer)
+      }
+      timers.length = 0
     }
   }
 }

@@ -23,8 +23,11 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
   error?: string
   busy = false
 
+  private destroyed = false
   private searchTimeout?: ReturnType<typeof setTimeout>
   private searchCounter = 0
+  private browseCounter = 0
+  private runCounter = 0
 
   constructor (
     public dialogRef: MatDialogRef<AutoEqDialogComponent>,
@@ -39,6 +42,7 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy () {
+    this.destroyed = true
     if (this.searchTimeout) clearTimeout(this.searchTimeout)
   }
 
@@ -48,18 +52,21 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
 
   async loadBrands () {
     await this.run('Loading the AutoEq database…', async () => {
-      this.brands = await this.service.getAutoEqBrands()
+      const brands = await this.service.getAutoEqBrands()
+      if (this.destroyed) return
+      this.brands = brands
     })
   }
 
   queryChanged (query: string) {
     this.query = query ?? ''
     this.browsedBrand = undefined
+    this.browseCounter++
     this.clearSelection()
     if (this.searchTimeout) clearTimeout(this.searchTimeout)
     if (!this.query.trim().length) {
       this.models = []
-      this.change.detectChanges()
+      if (!this.destroyed) this.change.detectChanges()
       return
     }
     this.searchTimeout = setTimeout(() => this.search(), 200)
@@ -71,42 +78,45 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
     try {
       const models = await this.service.searchAutoEq(query)
       // Ignore responses for queries the user has already typed past
-      if (id !== this.searchCounter) return
+      if (this.destroyed || id !== this.searchCounter) return
       this.models = models
       this.error = undefined
     } catch (err) {
-      if (id === this.searchCounter) this.error = this.errorMessage(err)
+      if (!this.destroyed && id === this.searchCounter) this.error = this.errorMessage(err)
     }
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
   }
 
   async browseBrand (brand: string) {
+    const id = ++this.browseCounter
     this.browsedBrand = brand
     this.clearSelection()
     this.models = []
     await this.run(`Loading ${brand} models…`, async () => {
       const models = await this.service.getAutoEqModels(brand)
+      if (this.destroyed || id !== this.browseCounter) return
       this.models = models.map(model => ({ ...model, brand }))
     })
   }
 
   backToBrands () {
     this.browsedBrand = undefined
+    this.browseCounter++
     this.models = []
     this.clearSelection()
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
   }
 
   selectModel (model: AutoEqModel) {
     this.selectedModel = model
     // Entries come sorted by AutoEq's preferred measurement source, so the first one is the default
     this.selectedResult = model.entries[0]
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
   }
 
   selectResult (result: AutoEqResult) {
     this.selectedResult = result
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
   }
 
   modelLabel (model: AutoEqModel) {
@@ -119,7 +129,7 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
     await this.run(`Loading ${result.name}…`, async () => {
       preset = await this.service.loadAutoEqResult(result)
     })
-    if (preset) this.dialogRef.close(preset)
+    if (!this.destroyed && preset) this.dialogRef.close(preset)
   }
 
   openAutoEq () {
@@ -144,18 +154,23 @@ export class AutoEqDialogComponent implements OnInit, OnDestroy {
   }
 
   private async run (status: string, task: () => Promise<void>) {
+    const id = ++this.runCounter
     this.busy = true
     this.status = status
     this.error = undefined
-    this.change.detectChanges()
+    if (!this.destroyed) this.change.detectChanges()
     try {
       await task()
     } catch (err) {
-      this.error = this.errorMessage(err)
+      if (!this.destroyed && id === this.runCounter) {
+        this.error = this.errorMessage(err)
+      }
     } finally {
-      this.busy = false
-      this.status = undefined
-      this.change.detectChanges()
+      if (id === this.runCounter) {
+        this.busy = false
+        this.status = undefined
+      }
+      if (!this.destroyed) this.change.detectChanges()
     }
   }
 }

@@ -1,4 +1,5 @@
-import { Component, OnInit, EventEmitter, Output } from '@angular/core'
+import { Component, OnInit, OnDestroy, EventEmitter, Output } from '@angular/core'
+import { Subscription } from 'rxjs'
 import { UIService } from '../../../services/ui.service'
 
 @Component({
@@ -6,10 +7,11 @@ import { UIService } from '../../../services/ui.service'
   templateUrl: './volume-booster-balance.component.html',
   styleUrls: [ './volume-booster-balance.component.scss' ]
 })
-export class VolumeBoosterBalanceComponent implements OnInit {
+export class VolumeBoosterBalanceComponent implements OnInit, OnDestroy {
   hide = false
   replaceKnobsWithSliders = false
   @Output() visibilityToggled = new EventEmitter()
+  private uiSettingsSubscription?: Subscription
   constructor (
     public ui: UIService
   ) { }
@@ -29,9 +31,13 @@ export class VolumeBoosterBalanceComponent implements OnInit {
   }
 
   setupListeners () {
-    this.ui.settingsChanged.subscribe(uiSettings => {
+    this.uiSettingsSubscription = this.ui.settingsChanged.subscribe(uiSettings => {
       this.replaceKnobsWithSliders = !!uiSettings.replaceKnobsWithSliders
     })
+  }
+
+  ngOnDestroy () {
+    this.uiSettingsSubscription?.unsubscribe()
   }
 
   async toggleVisibility () {

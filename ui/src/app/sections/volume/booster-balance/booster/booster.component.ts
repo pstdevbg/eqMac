@@ -94,7 +94,7 @@ export class BoosterComponent implements OnInit, OnDestroy {
   protected destroyEvents () {
     this.boosterService.offGainChanged(this.onGainChangedEventCallback)
     this.boosterService.offBoostEnabledChanged(this.onBoostEnabledChangedEventCallback)
-    this.onUISettingsChangedEventSubscription.unsubscribe()
+    this.onUISettingsChangedEventSubscription?.unsubscribe()
   }
 
   setGain (gain: number) {
@@ -124,6 +124,10 @@ export class BoosterComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy () {
+    if (this.ignoreUpdatesDebouncer) {
+      clearTimeout(this.ignoreUpdatesDebouncer)
+      this.ignoreUpdatesDebouncer = undefined
+    }
     this.destroyEvents()
   }
 }

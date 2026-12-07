@@ -122,7 +122,13 @@ export class ParametricEqualizerComponent extends EqualizerComponent implements 
   readonly graphWidth = 360
   readonly gridFrequencies = [ 100, 1000, 10000 ]
 
+  private destroyed = false
   private pushTimeout?: ReturnType<typeof setTimeout>
+  private inFlightPushCount = 0
+
+  private get hasPendingPush () {
+    return this.pushTimeout !== undefined || this.inFlightPushCount > 0
+  }
 
   constructor (
     public service: ParametricEqualizerService,
@@ -137,7 +143,9 @@ export class ParametricEqualizerComponent extends EqualizerComponent implements 
 
   async ngOnInit () {
     await this.sync()
-    this.setupEvents()
+    if (!this.destroyed) {
+      this.setupEvents()
+    }
   }
 
   async sync () {
@@ -149,19 +157,20 @@ export class ParametricEqualizerComponent extends EqualizerComponent implements 
       this.service.getPresets(),
       this.service.getSelectedPreset()
     ])
+    if (this.destroyed) return
     this.presets = presets
     this.selectedPreset = presets.find(preset => preset.id === selectedPreset.id) ?? selectedPreset
     this.change.detectChanges()
   }
 
-  private onPresetsChangedEventCallback: ParametricEqualizerPresetsChangedEventCallback
+  private onPresetsChangedEventCallback?: ParametricEqualizerPresetsChangedEventCallback
   protected setupEvents () {
     this.onPresetsChangedEventCallback = presets => {
-      if (!presets) return
+      if (!presets || this.destroyed) return
       this.presets = presets
       // Keep the edited copy if the user is mid-edit on Manual, otherwise pick up the stored version
       const stored = presets.find(p => p.id === this.selectedPreset?.id)
-      if (stored && !this.pushTimeout) {
+      if (stored && !this.hasPendingPush) {
         this.selectedPreset = stored
       }
       this.change.detectChanges()
@@ -170,7 +179,14 @@ export class ParametricEqualizerComponent extends EqualizerComponent implements 
   }
 
   ngOnDestroy () {
-    this.service.offPresetsChanged(this.onPresetsChangedEventCallback)
+    this.destroyed = true
+    if (this.pushTimeout) {
+      clearTimeout(this.pushTimeout)
+      this.pushTimeout = undefined
+    }
+    if (this.onPresetsChangedEventCallback) {
+      this.service.offPresetsChanged(this.onPresetsChangedEventCallback)
+    }
   }
 
   // MARK: - Presets
@@ -232,11 +248,13 @@ export class ParametricEqualizerComponent extends EqualizerComponent implements 
   private schedulePush () {
     if (this.pushTimeout) clearTimeout(this.pushTimeout)
     this.pushTimeout = setTimeout(async () => {
+      this.pushTimeout = undefined
       const preset = this.selectedPreset
+      this.inFlightPushCount++
       try {
         await this.service.updatePreset(preset, { select: true })
       } finally {
-        this.pushTimeout = undefined
+        this.inFlightPushCount--
       }
     }, 150)
   }
