@@ -5,6 +5,7 @@
 #   ./build.sh                     build UI, app and driver
 #   ./build.sh --skip-ui           reuse native/app/Embedded/ui.zip
 #   ./build.sh --install-driver    also install the driver (asks for your password)
+#   ./build.sh --pkg               also build a .pkg installer for app + driver
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -12,12 +13,14 @@ PRODUCTS="$ROOT/build/Build/Products/Release"
 LOG_DIR="$ROOT/build/logs"
 SKIP_UI=0
 INSTALL_DRIVER=0
+BUILD_PKG=0
 
 for arg in "$@"; do
   case "$arg" in
     --skip-ui) SKIP_UI=1 ;;
     --install-driver) INSTALL_DRIVER=1 ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    --pkg) BUILD_PKG=1 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -83,7 +86,13 @@ for bundle in eqMac.driver eqMac.app; do
   codesign --verify --deep --strict "$PRODUCTS/$bundle"
 done
 
-# 5. Optional driver install
+# 5. Optional .pkg installer (app + driver)
+if [ "$BUILD_PKG" = 1 ]; then
+  step "Building .pkg installer"
+  "$ROOT/scripts/build-pkg.sh"
+fi
+
+# 6. Optional driver install
 if [ "$INSTALL_DRIVER" = 1 ]; then
   step "Installing driver (password required)"
   pkill -x eqMac 2>/dev/null || true
